@@ -1,19 +1,98 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import struct
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from threading import Event
+
+from app.faces.adapter import FaceModelUnavailable
 from app.faces.config import FacesConfig
-from app.faces.db import initialize, status_counts
+from app.faces.crypto import FaceCrypto, FaceCryptoError
+from app.faces.db import audit, connect, initialize, status_counts
+from app.faces.enrollment import (
+    EnrollmentError,
+    PreparedEnrollment,
+    flag_existing_similarities,
+    normalize_name,
+    prepare_enrollment,
+)
 from app.faces.models import load_manifest
+from app.settings.browser import DirectoryUnavailable
+
+
+class EnrollmentConflict(RuntimeError):
+    def __init__(self, detail: str, *, directory_ref: str | None = None, action: str | None = None):
+        super().__init__(detail)
+        self.directory_ref = directory_ref
+        self.action = action
+
+
+class EnrollmentUnavailable(RuntimeError):
+    pass
+
+
+@dataclass
+class _EnrollmentJob:
+    id: str
+    actor_user_id: str
+    root_path: Path
+    root_identity: str
+    relative_path: str
+    state: str = "queued"
+    done: int = 0
+    total: int = 0
+    error: str | None = None
+    prepared: PreparedEnrollment | None = None
+    apply_result: dict | None = None
+    created_at: float = field(default_factory=time.monotonic)
+    task: asyncio.Task | None = None
+    cancel_event: Event = field(default_factory=Event)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 class FaceService:
-    def __init__(self, config: FacesConfig):
+    def __init__(self, config: FacesConfig, *, settings_service=None, adapter=None):
         self.config = config
+        self.settings_service = settings_service
+        self._adapter = adapter
+        self._adapter_lock = asyncio.Lock()
+        self._job_lock = asyncio.Lock()
+        self._jobs: dict[str, _EnrollmentJob] = {}
         self.worker_state = "idle"
         self.model_id = load_manifest()["model_id"]
         self.database_path = None
 
     def initialize(self) -> None:
         self.database_path = initialize(self.config)
+
+    async def close(self) -> None:
+        jobs = [job for job in self._jobs.values() if job.state in {"queued", "running"}]
+        for job in jobs:
+            job.cancel_event.set()
+        tasks = [job.task for job in jobs if job.task is not None]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=False)
+        self.worker_state = "idle"
 
     def status(self) -> dict:
         if self.database_path is None:
@@ -23,4 +102,631 @@ class FaceService:
             "model_id": self.model_id,
             "counts": status_counts(self.config),
             "worker_state": self.worker_state,
+        }
+
+    async def start_enrollment(
+        self,
+        *,
+        root_id: str,
+        relative_path: str,
+        actor_user_id: str,
+    ) -> dict:
+        if self.database_path is None:
+            raise RuntimeError("Face service has not been initialized")
+        async with self._job_lock:
+            self._expire_jobs()
+            if any(job.state in {"queued", "running"} for job in self._jobs.values()):
+                raise EnrollmentConflict("Another enrollment preview is already running")
+            root_path, volume_path, label, safe_relative_path = self._resolve_selection(
+                root_id, relative_path
+            )
+            exclusion = self._validate_source_separation(
+                root_path, volume_path=volume_path, label=label
+            )
+            if exclusion is not None:
+                raise EnrollmentConflict(
+                    "The enrollment folder is inside an indexed source. Add it as an exclusion before previewing.",
+                    directory_ref=exclusion,
+                    action="add_exclusion",
+                )
+            root_identity = hashlib.sha256(
+                os.path.normcase(str(root_path)).encode("utf-8")
+            ).hexdigest()
+            job_id = uuid.uuid4().hex
+            job = _EnrollmentJob(
+                id=job_id,
+                actor_user_id=actor_user_id,
+                root_path=root_path,
+                root_identity=root_identity,
+                relative_path=safe_relative_path,
+            )
+            self._jobs[job_id] = job
+            job.task = asyncio.create_task(self._run_preview(job))
+            return self._job_public(job)
+
+    def _resolve_selection(self, root_id: str, relative_path: str) -> tuple[Path, Path, str, str]:
+        if self.settings_service is None:
+            raise EnrollmentUnavailable("Folder browser is unavailable")
+        if "\\" in relative_path or "\x00" in relative_path:
+            raise EnrollmentError("relative_path must use safe POSIX folder names")
+        if relative_path in {"", "."}:
+            parts: tuple[str, ...] = ()
+        else:
+            parsed = PurePosixPath(relative_path)
+            if parsed.is_absolute() or any(part in {"", ".", ".."} for part in parsed.parts):
+                raise EnrollmentError("relative_path is invalid")
+            parts = parsed.parts
+        browser = self.settings_service.browser
+        listing = browser.browse(volume_ref=root_id)
+        reference = listing["current"]["ref"]
+        current_relative = "."
+        for component in parts:
+            listing = browser.browse(directory_ref=reference)
+            entry = next((item for item in listing["entries"] if item["name"] == component), None)
+            if entry is None:
+                raise DirectoryUnavailable("Enrollment folder was not found in the selected location")
+            reference = entry["ref"]
+            current_relative = entry["relative_path"]
+        root_path, volume_path, label = browser.resolve(reference)
+        try:
+            with os.scandir(root_path):
+                pass
+        except OSError as exc:
+            raise EnrollmentUnavailable("Enrollment folder cannot be read") from exc
+        return root_path, volume_path, label, current_relative
+
+    def _validate_source_separation(
+        self,
+        enrollment_root: Path,
+        *,
+        volume_path: Path,
+        label: str,
+    ) -> str | None:
+        if self.settings_service is None:
+            raise EnrollmentUnavailable("Configured source roots cannot be verified")
+        try:
+            engine = self.settings_service.engine_settings()
+            source_roots = [self._verified_source_path(path) for path in engine.roots]
+            exclusions = [self._verified_source_path(path) for path in engine.excluded_folders]
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise EnrollmentUnavailable(
+                "A configured source or exclusion is unavailable; enrollment is paused"
+            ) from exc
+
+        needing_exclusion = False
+        for source_root in source_roots:
+            if _inside(enrollment_root, source_root):
+                if any(_inside(enrollment_root, exclusion) for exclusion in exclusions):
+                    continue
+                if enrollment_root == source_root:
+                    raise EnrollmentConflict(
+                        "The enrollment folder is itself an indexed source and cannot be excluded. "
+                        "Choose a child folder or move it outside indexed sources.",
+                        action="move_enrollment_folder",
+                    )
+                needing_exclusion = True
+            elif _inside(source_root, enrollment_root):
+                raise EnrollmentConflict(
+                    "The enrollment folder contains an indexed source. Choose a narrower folder "
+                    "or move it outside indexed sources.",
+                    action="move_enrollment_folder",
+                )
+        if not needing_exclusion:
+            return None
+        try:
+            return self.settings_service.browser.issue_root_directory(
+                enrollment_root, volume_path, label
+            )
+        except DirectoryUnavailable as exc:
+            raise EnrollmentUnavailable(
+                "The enrollment folder reference could not be safely refreshed"
+            ) from exc
+
+    @staticmethod
+    def _verified_source_path(path: Path) -> Path:
+        if path.is_symlink():
+            raise OSError("Configured source identity cannot be verified")
+        resolved = Path(path).resolve(strict=True)
+        if not resolved.is_dir():
+            raise OSError("Configured source is not a directory")
+        with os.scandir(resolved):
+            pass
+        return resolved
+
+    async def _run_preview(self, job: _EnrollmentJob) -> None:
+        job.state = "running"
+        self.worker_state = "enrollment_preview"
+        loop = asyncio.get_running_loop()
+
+        def update_progress(done: int, total: int) -> None:
+            loop.call_soon_threadsafe(self._set_progress, job.id, done, total)
+
+        try:
+            adapter = await self._get_adapter()
+            prepared = await asyncio.to_thread(
+                prepare_enrollment,
+                job.root_path,
+                root_identity=job.root_identity,
+                config=self.config,
+                adapter=adapter,
+                progress=update_progress,
+                cancelled=job.cancel_event,
+            )
+            existing = await asyncio.to_thread(self._existing_embeddings, adapter.model_id)
+            flag_existing_similarities(
+                prepared, existing, self.config.duplicate_warning_similarity
+            )
+            job.prepared = prepared
+            job.state = "ready"
+        except (
+            EnrollmentError, FaceCryptoError, FaceModelUnavailable, OSError,
+            RuntimeError, ValueError, sqlite3.Error,
+        ) as exc:
+            job.error = str(exc) if isinstance(exc, (EnrollmentError, FaceModelUnavailable)) else (
+                "Enrollment preview failed because a configured resource was unavailable"
+            )
+            job.state = "failed"
+        finally:
+            self.worker_state = "idle"
+
+    def _set_progress(self, job_id: str, done: int, total: int) -> None:
+        job = self._jobs.get(job_id)
+        if job is not None and job.state == "running":
+            job.done = done
+            job.total = total
+
+    async def _get_adapter(self):
+        if self._adapter is not None:
+            return self._adapter
+        async with self._adapter_lock:
+            if self._adapter is None:
+                from app.faces.adapter import YuNetSFaceAdapter
+
+                self._adapter = YuNetSFaceAdapter(
+                    self.config.model_dir,
+                    confidence_threshold=self.config.detector_floor_score,
+                )
+        return self._adapter
+
+    def _existing_embeddings(self, model_id: str) -> list[tuple[str, tuple[float, ...]]]:
+        crypto = FaceCrypto(self.config.encryption_key)
+        result = []
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT image.id, image.embedding FROM enrollment_images AS image "
+                "JOIN people ON people.id = image.person_id "
+                "WHERE image.accepted = 1 AND image.embedding IS NOT NULL AND image.model_id = ? "
+                "AND people.status = 'active' AND people.consent_state IN ('consented','lawful_basis')",
+                (model_id,),
+            ).fetchall()
+        for row in rows:
+            raw = crypto.decrypt(
+                row["embedding"], associated_data=f"embedding:{row['id']}".encode()
+            )
+            if len(raw) % 4:
+                raise FaceCryptoError("Encrypted enrollment embedding has an invalid shape")
+            vector = struct.unpack(f"<{len(raw) // 4}f", raw)
+            if not all(math.isfinite(value) for value in vector):
+                raise FaceCryptoError("Encrypted enrollment embedding contains invalid values")
+            result.append((row["id"], tuple(vector)))
+        return result
+
+    def get_job(self, job_id: str, actor_user_id: str) -> dict | None:
+        self._expire_jobs()
+        job = self._jobs.get(job_id)
+        if job is None or job.actor_user_id != actor_user_id:
+            return None
+        return self._job_public(job)
+
+    @staticmethod
+    def _job_public(job: _EnrollmentJob) -> dict:
+        return {
+            "id": job.id,
+            "state": job.state,
+            "progress": {"done": job.done, "total": job.total},
+            "error": job.error,
+            "relative_path": job.relative_path,
+            "people": job.prepared.people if job.prepared is not None else [],
+            "apply_result": job.apply_result,
+        }
+
+    def get_crop(self, crop_id: str) -> bytes | None:
+        for job in self._jobs.values():
+            if job.prepared is None:
+                continue
+            photo = job.prepared.photos.get(crop_id)
+            if photo is not None and photo.crop is not None:
+                return photo.crop
+        with connect(self.config) as connection:
+            row = connection.execute(
+                "SELECT crop FROM enrollment_images WHERE id = ? AND accepted = 1 AND crop IS NOT NULL",
+                (crop_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return FaceCrypto(self.config.encryption_key).decrypt(
+            row["crop"], associated_data=f"crop:{crop_id}".encode()
+        )
+
+    def apply_enrollment(
+        self,
+        *,
+        job_id: str,
+        actor_user_id: str,
+        request_id: str | None,
+        edits: list[dict],
+    ) -> dict:
+        job = self._jobs.get(job_id)
+        if job is None or job.actor_user_id != actor_user_id:
+            raise KeyError("Enrollment job was not found")
+        if job.state == "applied" and job.apply_result is not None:
+            with connect(self.config) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="enrollment.apply.replayed",
+                    request_id=request_id,
+                    details={"job_id": job.id},
+                )
+                connection.commit()
+            return job.apply_result
+        if job.state != "ready" or job.prepared is None:
+            raise EnrollmentConflict("Enrollment preview must finish successfully before Apply")
+
+        prepared = job.prepared
+        by_folder = {person["folder"]: person for person in prepared.people}
+        edit_by_folder = {item["folder"]: item for item in edits}
+        if len(edit_by_folder) != len(edits) or set(edit_by_folder) - set(by_folder):
+            raise EnrollmentError("Apply edits contain a duplicate or unknown folder")
+        skipped = {folder for folder, edit in edit_by_folder.items() if edit.get("skip")}
+        targets = self._resolve_merge_targets(prepared.people, edit_by_folder, skipped)
+        crypto = FaceCrypto(self.config.encryption_key)
+        now = _utc_now()
+        created_people: set[str] = set()
+        stored_images: set[str] = set()
+        skipped_images = 0
+
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                candidate_ids = {person["id"] for person in prepared.people}
+                for source in prepared.people:
+                    folder = source["folder"]
+                    if folder in skipped or source["skipped"]:
+                        continue
+                    if targets[folder] != source["id"]:
+                        continue
+                    edit = edit_by_folder.get(folder, {})
+                    target_id = targets[folder]
+                    target_exists = connection.execute(
+                        "SELECT id FROM people WHERE id = ?", (target_id,)
+                    ).fetchone() is not None
+                    source_key = self._source_key(prepared.root_identity, folder)
+                    existing_source = connection.execute(
+                        "SELECT person_id FROM enrollment_sources WHERE source_key = ?",
+                        (source_key,),
+                    ).fetchone()
+                    if existing_source is not None and existing_source["person_id"] != target_id:
+                        raise EnrollmentConflict(
+                            "This source folder is already linked to another person; resolve it in People first"
+                        )
+                    if not target_exists and target_id not in candidate_ids:
+                        raise EnrollmentError("Merge target was not found")
+                    current = None
+                    if target_exists and target_id == source["id"]:
+                        current = connection.execute(
+                            "SELECT display_name,status,consent_state,consent_at,notice_version,"
+                            "employee_id,email FROM people WHERE id=?", (target_id,)
+                        ).fetchone()
+                    display_name = normalize_name(
+                        edit.get("rename_to")
+                        or (current["display_name"] if current is not None else source["display_name"])
+                    )
+                    if not display_name:
+                        raise EnrollmentError("A person name cannot be empty")
+                    consent_state = edit.get("consent_state") or (
+                        current["consent_state"] if current is not None else "unknown"
+                    )
+                    consent_at = edit.get(
+                        "consent_at", current["consent_at"] if current is not None else None
+                    )
+                    notice_version = edit.get(
+                        "notice_version", current["notice_version"] if current is not None else None
+                    )
+                    if consent_state in {"consented", "lawful_basis"} and not (
+                        consent_at and notice_version
+                    ):
+                        raise EnrollmentError(
+                            "Consent or legal-basis state requires a date and notice version"
+                        )
+                    status_value = edit.get("status") or source["status"]
+                    if consent_state == "opted_out":
+                        status_value = "opted_out"
+                    if current is not None and "status" not in edit:
+                        status_value = current["status"]
+                    if consent_state == "opted_out":
+                        status_value = "opted_out"
+                    if not target_exists:
+                        connection.execute(
+                            "INSERT INTO people(id,display_name,normalized_name,status,source_folder,"
+                            "consent_state,consent_at,notice_version,opted_out_at,created_at,employee_id,email) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                target_id, display_name, display_name.casefold(), status_value,
+                                f"{prepared.root_identity}/{folder}", consent_state, consent_at, notice_version,
+                                now if status_value == "opted_out" else None, now,
+                                edit.get("employee_id", source["employee_id"]),
+                                edit.get("email", source["email"]),
+                            ),
+                        )
+                        created_people.add(target_id)
+                    elif target_id == source["id"]:
+                        if current is None:
+                            raise EnrollmentError("Could not verify an existing person record")
+                        connection.execute(
+                            "UPDATE people SET display_name=?,normalized_name=?,status=?,consent_state=?,"
+                            "consent_at=?,notice_version=?,employee_id=?,email=?,opted_out_at=? WHERE id=?",
+                            (
+                                display_name, display_name.casefold(), status_value, consent_state,
+                                edit.get("consent_at", current["consent_at"]),
+                                edit.get("notice_version", current["notice_version"]),
+                                edit.get("employee_id", source["employee_id"] or current["employee_id"]),
+                                edit.get("email", source["email"] or current["email"]),
+                                now if status_value == "opted_out" else None, target_id,
+                            ),
+                        )
+                    if status_value == "opted_out" or consent_state == "opted_out":
+                        connection.execute("DELETE FROM detections WHERE person_id = ?", (target_id,))
+                        connection.execute(
+                            "DELETE FROM enrollment_images WHERE person_id = ?", (target_id,)
+                        )
+
+                for source in prepared.people:
+                    folder = source["folder"]
+                    if folder in skipped or source["skipped"]:
+                        continue
+                    edit = edit_by_folder.get(folder, {})
+                    target_id = targets[folder]
+                    target_exists = connection.execute(
+                        "SELECT id FROM people WHERE id = ?", (target_id,)
+                    ).fetchone() is not None
+                    if not target_exists:
+                        raise EnrollmentError("Merge target was not found")
+                    existing_source = connection.execute(
+                        "SELECT person_id FROM enrollment_sources WHERE source_key = ?",
+                        (self._source_key(prepared.root_identity, folder),),
+                    ).fetchone()
+                    if existing_source is not None and existing_source["person_id"] != target_id:
+                        raise EnrollmentConflict(
+                            "This source folder is already linked to another person; resolve it in People first"
+                        )
+
+                    connection.execute(
+                        "INSERT OR IGNORE INTO enrollment_sources"
+                        "(source_key,person_id,applied_by,source_root_id,relative_path,created_at) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (
+                            self._source_key(prepared.root_identity, folder), target_id,
+                            actor_user_id, prepared.root_identity, folder, now,
+                        ),
+                    )
+
+                    target_consent = connection.execute(
+                        "SELECT status, consent_state FROM people WHERE id = ?", (target_id,)
+                    ).fetchone()
+                    source_consent = (
+                        target_consent["consent_state"]
+                        if target_id == source["id"]
+                        else edit.get("consent_state", "unknown")
+                    )
+                    may_store = (
+                        target_consent["status"] != "opted_out"
+                        and target_consent["consent_state"] in {"consented", "lawful_basis"}
+                        and source_consent in {"consented", "lawful_basis"}
+                        and (edit.get("status") or source["status"]) != "opted_out"
+                        and source["status"] != "opted_out"
+                    )
+                    excluded = set(edit.get("exclude_photos", []))
+                    person_photos = [
+                        photo for photo in source["photos"]
+                        if photo["id"] in prepared.photos
+                    ]
+                    if excluded - {photo["relative_path"] for photo in person_photos}:
+                        raise EnrollmentError("Apply edits exclude a photo outside the selected person folder")
+                    for photo_view in person_photos:
+                        photo = prepared.photos[photo_view["id"]]
+                        if (not may_store or photo.status != "ok"
+                                or photo.relative_path in excluded or photo.embedding is None
+                                or photo.crop is None):
+                            skipped_images += 1
+                            continue
+                        if not all(math.isfinite(value) for value in photo.embedding):
+                            raise EnrollmentError("A face embedding contains invalid values")
+                        vector = struct.pack(f"<{len(photo.embedding)}f", *photo.embedding)
+                        encrypted_embedding = crypto.encrypt(
+                            vector, associated_data=f"embedding:{photo.id}".encode()
+                        )
+                        encrypted_crop = crypto.encrypt(
+                            photo.crop, associated_data=f"crop:{photo.id}".encode()
+                        )
+                        relative_path = f"{prepared.root_identity}/{photo.relative_path}"
+                        connection.execute(
+                            "DELETE FROM enrollment_images WHERE person_id = ? AND relative_path = ?",
+                            (target_id, relative_path),
+                        )
+                        connection.execute(
+                            "INSERT OR IGNORE INTO enrollment_images"
+                            "(id,person_id,relative_path,sha256,quality,embedding,crop,model_id,accepted,reason,created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,1,NULL,?)",
+                            (
+                                photo.id, target_id, relative_path, photo.sha256,
+                                json.dumps(photo.quality, separators=(",", ":"), sort_keys=True),
+                                encrypted_embedding, encrypted_crop, self._get_model_id(), now,
+                            ),
+                        )
+                        stored_images.add(photo.id)
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="enrollment.applied",
+                    request_id=request_id,
+                    details={
+                        "job_id": job.id,
+                        "people_count": len(set(targets.values())),
+                        "images_stored": len(stored_images),
+                    },
+                )
+                connection.commit()
+            except (sqlite3.Error, EnrollmentError, EnrollmentConflict, ValueError):
+                connection.rollback()
+                raise
+
+        result = {
+            "job_id": job.id,
+            "people_created": len(created_people),
+            "photos_stored": len(stored_images),
+            "photos_skipped": skipped_images,
+        }
+        job.apply_result = result
+        job.state = "applied"
+        return result
+
+    @staticmethod
+    def _resolve_merge_targets(
+        people: list[dict],
+        edits: dict[str, dict],
+        skipped: set[str],
+    ) -> dict[str, str]:
+        by_folder = {person["folder"]: person for person in people}
+        by_id = {person["id"]: person for person in people}
+        result = {}
+        for person in people:
+            folder = person["folder"]
+            if folder in skipped or person["skipped"]:
+                continue
+            merge_into = edits.get(folder, {}).get("merge_into")
+            if not merge_into:
+                result[folder] = person["id"]
+                continue
+            target = by_folder.get(merge_into) or by_id.get(merge_into)
+            if target is not None:
+                if target["folder"] == folder or target["folder"] in skipped or target["skipped"]:
+                    raise EnrollmentError("A person cannot be merged into itself or a skipped person")
+                if edits.get(target["folder"], {}).get("merge_into"):
+                    raise EnrollmentError("Merge targets cannot themselves be merged")
+                result[folder] = target["id"]
+            else:
+                result[folder] = merge_into
+        return result
+
+    @staticmethod
+    def _source_key(root_identity: str, folder: str) -> str:
+        return hashlib.sha256(f"{root_identity}/{folder}".encode("utf-8")).hexdigest()
+
+    def _get_model_id(self) -> str:
+        return self._adapter.model_id if self._adapter is not None else self.model_id
+
+    def list_people(self) -> list[dict]:
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT people.id,people.display_name,people.status,people.employee_id,people.email,"
+                "people.consent_state,people.consent_at,people.notice_version,people.created_at,"
+                "COUNT(enrollment_images.id) AS reference_count "
+                "FROM people LEFT JOIN enrollment_images ON enrollment_images.person_id=people.id "
+                "GROUP BY people.id ORDER BY people.display_name COLLATE NOCASE"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_person(
+        self,
+        *,
+        person_id: str,
+        actor_user_id: str,
+        request_id: str | None,
+        changes: dict,
+    ) -> dict:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                person = connection.execute(
+                    "SELECT id,display_name,status FROM people WHERE id = ?", (person_id,)
+                ).fetchone()
+                if person is None:
+                    raise KeyError("Person was not found")
+                updates = {}
+                if "display_name" in changes:
+                    display_name = normalize_name(changes["display_name"])
+                    if not display_name:
+                        raise EnrollmentError("A person name cannot be empty")
+                    updates["display_name"] = display_name
+                    updates["normalized_name"] = display_name.casefold()
+                for key in ("employee_id", "email", "status", "consent_state", "consent_at", "notice_version"):
+                    if key in changes:
+                        updates[key] = changes[key]
+                if updates:
+                    assignments = ",".join(f"{key}=?" for key in updates)
+                    connection.execute(
+                        f"UPDATE people SET {assignments} WHERE id = ?",
+                        (*updates.values(), person_id),
+                    )
+                opted_out = updates.get("status") == "opted_out" or updates.get("consent_state") == "opted_out"
+                if opted_out:
+                    connection.execute(
+                        "UPDATE people SET status='opted_out',consent_state='opted_out',opted_out_at=? "
+                        "WHERE id=?", (_utc_now(), person_id),
+                    )
+                    connection.execute("DELETE FROM detections WHERE person_id = ?", (person_id,))
+                    connection.execute("DELETE FROM enrollment_images WHERE person_id = ?", (person_id,))
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="person.updated",
+                    request_id=request_id,
+                    target_person_id=person_id,
+                    details={"fields": sorted(updates), "biometric_purge": opted_out},
+                )
+                connection.commit()
+            except (KeyError, sqlite3.Error, EnrollmentError, ValueError):
+                connection.rollback()
+                raise
+        return next((person for person in self.list_people() if person["id"] == person_id), {})
+
+    def delete_person(
+        self,
+        *,
+        person_id: str,
+        confirmation: str,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> None:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                person = connection.execute(
+                    "SELECT display_name FROM people WHERE id = ?", (person_id,)
+                ).fetchone()
+                if person is None:
+                    raise KeyError("Person was not found")
+                if confirmation != f"DELETE {person['display_name']}":
+                    raise EnrollmentError("Typed confirmation did not match the person's displayed name")
+                connection.execute("DELETE FROM people WHERE id = ?", (person_id,))
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="person.deleted",
+                    request_id=request_id,
+                    target_person_id=person_id,
+                    details={"biometric_purge": True},
+                )
+                connection.commit()
+            except (KeyError, sqlite3.Error, EnrollmentError, ValueError):
+                connection.rollback()
+                raise
+
+    def _expire_jobs(self) -> None:
+        cutoff = time.monotonic() - 1800
+        self._jobs = {
+            key: job for key, job in self._jobs.items()
+            if job.created_at >= cutoff or job.state in {"queued", "running"}
         }

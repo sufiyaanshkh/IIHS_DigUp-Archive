@@ -55,7 +55,7 @@ class FaceFoundationTests(unittest.TestCase):
 
         with connect(config) as connection:
             migrations = connection.execute("SELECT version FROM face_migrations").fetchall()
-            self.assertEqual([row["version"] for row in migrations], [1])
+            self.assertEqual([row["version"] for row in migrations], [1, 2, 3])
             self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             for table in (
                 "people", "enrollment_images", "media_files", "detections",

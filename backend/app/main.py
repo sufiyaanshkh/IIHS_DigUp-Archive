@@ -44,6 +44,7 @@ def create_app(
     digup: DigUpAdapter | None = None,
     settings_path: str | None = None,
     settings_service: SettingsService | None = None,
+    face_adapter=None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
     config.validate()
@@ -66,7 +67,11 @@ def create_app(
         from app.faces.routes import create_router as create_faces_router
         from app.faces.service import FaceService
 
-        face_service = FaceService(FacesConfig.from_env())
+        face_service = FaceService(
+            FacesConfig.from_env(),
+            settings_service=archive_settings,
+            adapter=face_adapter,
+        )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -76,6 +81,8 @@ def create_app(
                 face_service.initialize()
             yield
         finally:
+            if face_service is not None:
+                await face_service.close()
             await archive_engine.close()
 
     application = FastAPI(title="IIHS Media Archive API", lifespan=lifespan)

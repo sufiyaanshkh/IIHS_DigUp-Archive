@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import sqlite3
 import stat
 from collections.abc import Iterator
@@ -11,7 +12,7 @@ from pathlib import Path
 from app.faces.config import FacesConfig
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 
 def _utc_now() -> str:
@@ -54,20 +55,16 @@ def initialize(config: FacesConfig) -> Path:
             ).fetchone()[0]
             if current > SCHEMA_VERSION:
                 raise RuntimeError("Face database was created by a newer application version")
-            if current < 1:
-                statement = ""
-                for line in _SCHEMA_V1.splitlines(keepends=True):
-                    statement += line
-                    if sqlite3.complete_statement(statement):
-                        if statement.strip():
-                            connection.execute(statement)
-                        statement = ""
-                if statement.strip():
-                    raise RuntimeError("Face database migration contains an incomplete statement")
+            migrations = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+            while current < SCHEMA_VERSION:
+                next_version = current + 1
+                script = migrations[next_version]
+                _execute_script(connection, script)
                 connection.execute(
                     "INSERT INTO face_migrations(version, applied_at) VALUES(?, ?)",
-                    (1, _utc_now()),
+                    (next_version, _utc_now()),
                 )
+                current = next_version
             connection.commit()
         except Exception:
             if connection.in_transaction:
@@ -75,6 +72,18 @@ def initialize(config: FacesConfig) -> Path:
             raise
     _set_mode(database_path, 0o600)
     return database_path
+
+
+def _execute_script(connection: sqlite3.Connection, script: str) -> None:
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            if statement.strip():
+                connection.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError("Face database migration contains an incomplete statement")
 
 
 @contextmanager
@@ -103,6 +112,24 @@ def status_counts(config: FacesConfig) -> dict[str, int]:
                 "SELECT COUNT(*) FROM detections WHERE status = 'review'"
             ).fetchone()[0],
         }
+
+
+def audit(
+    connection: sqlite3.Connection,
+    *,
+    actor_user_id: str,
+    action: str,
+    request_id: str | None,
+    target_person_id: str | None = None,
+    details: dict | None = None,
+) -> None:
+    connection.execute(
+        "INSERT INTO face_audit(actor_user_id,action,target_person_id,details,request_id,created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (actor_user_id, action, target_person_id,
+         json.dumps(details or {}, separators=(",", ":"), sort_keys=True),
+         request_id, _utc_now()),
+    )
 
 
 _SCHEMA_V1 = """
@@ -196,4 +223,23 @@ CREATE TABLE face_audit (
     created_at TEXT NOT NULL
 );
 CREATE INDEX face_audit_created_at ON face_audit(created_at);
+"""
+
+
+_SCHEMA_V2 = """
+ALTER TABLE people ADD COLUMN employee_id TEXT;
+ALTER TABLE people ADD COLUMN email TEXT;
+CREATE UNIQUE INDEX people_employee_id ON people(employee_id COLLATE NOCASE) WHERE employee_id IS NOT NULL;
+CREATE UNIQUE INDEX people_email ON people(email COLLATE NOCASE) WHERE email IS NOT NULL;
+"""
+
+_SCHEMA_V3 = """
+CREATE TABLE enrollment_sources (
+    source_key TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    applied_by TEXT NOT NULL,
+    source_root_id TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
