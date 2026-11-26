@@ -65,6 +65,16 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "faces.status.viewed")
         return service.status()
 
+    @router.get("/search-people")
+    def search_people(
+        request: Request,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> dict:
+        record_read(request, actor, "people.search_options.viewed")
+        return {"people": service.list_search_people()}
+
     @router.get("/scan")
     def media_scan_status(
         actor: AuthenticatedSession = Depends(

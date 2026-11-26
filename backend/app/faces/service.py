@@ -216,6 +216,52 @@ class FaceService:
                 connection.rollback()
                 raise
 
+    def reject_search_match(
+        self,
+        *,
+        actor_user_id: str,
+        request_id: str | None,
+        root_id: str,
+        relative_path: str,
+        size: int,
+        mtime_ns: int,
+        person_id: str,
+    ) -> int:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                detection_count = connection.execute(
+                    "SELECT COUNT(*) FROM detections d "
+                    "JOIN media_files m ON m.id=d.media_id "
+                    "JOIN people p ON p.id=d.person_id "
+                    "WHERE m.root_id=? AND m.relative_path=? AND m.size=? AND m.mtime_ns=? "
+                    "AND m.status='done' AND d.person_id=? AND d.status IN ('auto','confirmed') "
+                    "AND p.status='active' AND p.consent_state IN ('consented','lawful_basis')",
+                    (root_id, relative_path, size, mtime_ns, person_id),
+                ).fetchone()[0]
+                if not detection_count:
+                    raise KeyError("Person match was not found")
+                connection.execute(
+                    "UPDATE detections SET status='rejected',reviewed_by=? "
+                    "WHERE person_id=? AND status IN ('auto','confirmed') AND media_id IN ("
+                    "SELECT m.id FROM media_files m WHERE m.root_id=? AND m.relative_path=? "
+                    "AND m.size=? AND m.mtime_ns=? AND m.status='done')",
+                    (actor_user_id, person_id, root_id, relative_path, size, mtime_ns),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="search_match.rejected",
+                    request_id=request_id,
+                    target_person_id=person_id,
+                    details={"detection_count": detection_count},
+                )
+                connection.commit()
+                return detection_count
+            except (KeyError, sqlite3.Error):
+                connection.rollback()
+                raise
+
     async def resume_interrupted_scan(self) -> dict | None:
         state = self._scan_state()
         resumable = (
@@ -1092,6 +1138,15 @@ class FaceService:
                 "COUNT(enrollment_images.id) AS reference_count "
                 "FROM people LEFT JOIN enrollment_images ON enrollment_images.person_id=people.id "
                 "GROUP BY people.id ORDER BY people.display_name COLLATE NOCASE"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_search_people(self) -> list[dict]:
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT id,display_name FROM people "
+                "WHERE status='active' AND consent_state IN ('consented','lawful_basis') "
+                "ORDER BY display_name COLLATE NOCASE,id"
             ).fetchall()
         return [dict(row) for row in rows]
 

@@ -1,4 +1,4 @@
-import type { ArchiveListing, EnginePrewarm, EngineReload, EngineStatus, ImageMetadata, IndexingStatus, MediaMetadata, PersonSearchFilters, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
+import type { ArchiveListing, EnginePrewarm, EngineReload, EngineStatus, FaceOverlayItem, ImageMetadata, IndexingStatus, MediaMetadata, PersonSearchFilters, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
 import { authApi } from "@/lib/auth-api";
 
 async function request<T>(path: string, init?: RequestInit, csrf = false): Promise<T> {
@@ -65,5 +65,13 @@ export const archiveApi = {
   }, true),
   mediaMetadata: (handle: string) => request<MediaMetadata>(`/api/media/${encodeURIComponent(handle)}`),
   imageMetadata: (handle: string) => request<ImageMetadata>(`/api/media/${encodeURIComponent(handle)}/image-metadata`),
+  mediaFaces: (handle: string) => request<{ faces: FaceOverlayItem[]; warning?: string }>(
+    `/api/media/${encodeURIComponent(handle)}/faces`,
+  ),
+  rejectPersonMatch: (handle: string, personId: string) => request<{ rejected: boolean; count: number }>(
+    `/api/media/${encodeURIComponent(handle)}/faces/${encodeURIComponent(personId)}/reject`,
+    { method: "POST" },
+    true,
+  ),
   mediaStreamUrl: (handle: string) => `/api/media/${encodeURIComponent(handle)}/stream`,
 };

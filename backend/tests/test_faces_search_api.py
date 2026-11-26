@@ -204,6 +204,83 @@ class FaceSearchApiTests(unittest.TestCase):
         self.assertNotIn("score", face)
         self.assertNotIn("embedding", face)
 
+    def test_search_people_options_expose_only_eligible_names_to_reviewers(self) -> None:
+        with connect(self.face_config) as connection:
+            connection.execute(
+                "INSERT INTO people(id,display_name,normalized_name,status,consent_state,created_at) "
+                "VALUES('person-2','Former Person','former person','former','consented','now')"
+            )
+            connection.execute(
+                "INSERT INTO people(id,display_name,normalized_name,status,consent_state,created_at) "
+                "VALUES('person-3','Pending Person','pending person','active','pending','now')"
+            )
+        with self._client() as client:
+            response = client.get("/api/faces/search-people")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            "people": [{"id": "person-1", "display_name": "Synthetic Person"}],
+        })
+
+    def test_search_people_options_reject_employee_role(self) -> None:
+        with TestClient(self.app, base_url="https://testserver") as client:
+            client.cookies.set(SESSION_COOKIE, self.employee_cookie)
+            response = client.get("/api/faces/search-people")
+        self.assertEqual(response.status_code, 403)
+
+    def test_person_gallery_date_filter_uses_media_modified_time(self) -> None:
+        with self._client() as client:
+            response = client.post("/api/search", json={
+                "people": ["person-1"],
+                "modified_from": "2000-01-01",
+                "modified_to": "2000-01-02",
+            })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["hits"], [])
+        self.assertEqual(response.json()["total"], 0)
+
+    def test_reject_search_match_updates_detection_and_audits_reviewer(self) -> None:
+        with self._client() as client:
+            gallery = client.post("/api/search", json={"people": ["person-1"]})
+            self.assertEqual(gallery.status_code, 200, gallery.text)
+            handle = gallery.json()["hits"][0]["id"]
+            csrf = client.get("/auth/session").headers["x-csrf-token"]
+            response = client.post(
+                f"/api/media/{handle}/faces/person-1/reject",
+                headers={"origin": "https://testserver", "x-csrf-token": csrf},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"rejected": True, "count": 1})
+        with connect(self.face_config) as connection:
+            detection = connection.execute(
+                "SELECT status,reviewed_by FROM detections WHERE id='detection-1'"
+            ).fetchone()
+            audit = connection.execute(
+                "SELECT action,target_person_id,details FROM face_audit "
+                "WHERE action='search_match.rejected'"
+            ).fetchone()
+        self.assertEqual(detection["status"], "rejected")
+        self.assertEqual(detection["reviewed_by"], "reviewer")
+        self.assertEqual(audit["target_person_id"], "person-1")
+        self.assertIn('"detection_count":1', audit["details"])
+
+    def test_reject_search_match_requires_reviewer_role(self) -> None:
+        with self._client() as reviewer:
+            gallery = reviewer.post("/api/search", json={"people": ["person-1"]})
+        handle = gallery.json()["hits"][0]["id"]
+        with TestClient(self.app, base_url="https://testserver") as employee:
+            employee.cookies.set(SESSION_COOKIE, self.employee_cookie)
+            csrf = employee.get("/auth/session").headers["x-csrf-token"]
+            response = employee.post(
+                f"/api/media/{handle}/faces/person-1/reject",
+                headers={"origin": "https://testserver", "x-csrf-token": csrf},
+            )
+        self.assertEqual(response.status_code, 403)
+        with connect(self.face_config) as connection:
+            status = connection.execute(
+                "SELECT status FROM detections WHERE id='detection-1'"
+            ).fetchone()["status"]
+        self.assertEqual(status, "confirmed")
+
     def test_plain_search_does_not_touch_face_database(self) -> None:
         self.app.state.faces.audit_person_search = Mock(
             side_effect=AssertionError("plain search must not access the face database")

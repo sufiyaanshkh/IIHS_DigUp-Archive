@@ -1,7 +1,7 @@
 import Image from "next/image";
 import { AudioLines, FileText, Image as ImageIcon, Video } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
-import { formatBytes, type ArchiveResult, type ImageMetadata, type MediaMetadata } from "@/lib/archive-types";
+import { formatBytes, type ArchiveResult, type FaceOverlayItem, type ImageMetadata, type MediaMetadata } from "@/lib/archive-types";
 import { archiveApi, ArchiveApiError } from "@/lib/archive-api";
 import { Button } from "@/components/ui/button";
 
@@ -13,6 +13,10 @@ type Props = {
   imageMetadata?: ImageMetadata;
   imageMetadataLoading: boolean;
   imageMetadataError: string | null;
+  faces?: FaceOverlayItem[];
+  faceOverlayEnabled?: boolean;
+  faceOverlayLoading?: boolean;
+  faceOverlayError?: string | null;
 };
 
 const photographyFields: Array<{ id: keyof ImageMetadata; label: string }> = [
@@ -38,12 +42,13 @@ function highlightedExcerpt(text: string): ReactNode[] {
   return parts;
 }
 
-export function PreviewPane({ result, metadata, metadataLoading, metadataError, imageMetadata, imageMetadataLoading, imageMetadataError }: Props) {
+export function PreviewPane({ result, metadata, metadataLoading, metadataError, imageMetadata, imageMetadataLoading, imageMetadataError, faces = [], faceOverlayEnabled = false, faceOverlayLoading = false, faceOverlayError = null }: Props) {
   const [previewError, setPreviewError] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [playingVideo, setPlayingVideo] = useState(false);
   const [playbackError, setPlaybackError] = useState(false);
   const [expandedExcerpt, setExpandedExcerpt] = useState(false);
+  const [faceBoxesVisible, setFaceBoxesVisible] = useState(false);
   const [page, setPage] = useState(() =>
     (result.segment === "page" || result.segment === "page_image") && result.loc != null && result.loc >= 1
       ? Math.floor(result.loc) : 1);
@@ -55,6 +60,9 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
   const audioRef = useRef<HTMLAudioElement>(null);
   const Icon = result.kind === "video" ? Video : result.kind === "audio" ? AudioLines : result.kind === "image" || result.kind === "screenshot" ? ImageIcon : FileText;
   const photography = result.kind === "image" || result.kind === "screenshot" || result.kind === "video";
+  const facesAtPosition = result.kind === "video"
+    ? faces.filter((face) => face.frame_ms != null && Math.abs(face.frame_ms / 1000 - position) <= 0.6)
+    : faces.filter((face) => face.frame_ms == null);
   const pageCountValue = Number(metadata?.metadata?.pages ?? result.metadata?.pages);
   const pageCount = Number.isInteger(pageCountValue) && pageCountValue > 0 ? pageCountValue : null;
   const durationValue = Number(metadata?.metadata?.duration ?? result.metadata?.duration);
@@ -106,9 +114,27 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
         ) : (
           <div className="grid h-full place-items-center text-brick/70"><Icon aria-hidden="true" className="size-14" strokeWidth={1.2} /></div>
         )}
+        {faceBoxesVisible && facesAtPosition.length ? <svg aria-label="Recognized face locations" className="pointer-events-none absolute inset-0 size-full" viewBox="0 0 1 1" preserveAspectRatio="xMidYMid meet">
+          {facesAtPosition.map((face, index) => {
+            const [x, y, width, height] = face.bbox;
+            return <g key={`${face.person_id}-${face.frame_ms ?? "image"}-${index}`}>
+              <rect x={x} y={y} width={width} height={height} fill="none" stroke="#a33b2d" strokeWidth="0.004" />
+              <text x={x} y={Math.max(0.02, y - 0.008)} fill="white" stroke="#222" strokeWidth="0.0015" paintOrder="stroke" fontSize="0.02">{face.name}</text>
+            </g>;
+          })}
+        </svg> : null}
         {!photography && (result.engine_kind === "pdf" || result.location) ? <span className="absolute bottom-3 left-3 rounded-full bg-ink/70 px-2.5 py-1 font-mono text-[11px] text-white">{result.engine_kind === "pdf" ? `p. ${page}` : result.location}</span> : null}
       </div>
       <div className="flex flex-1 flex-col px-5 pb-5 pt-4">
+        {faceOverlayEnabled && photography ? <div className="mb-3">
+          <button type="button" aria-pressed={faceBoxesVisible} onClick={() => setFaceBoxesVisible((visible) => !visible)}
+            className="text-xs font-medium text-brick focus-visible:outline-2 focus-visible:outline-brick">
+            {faceBoxesVisible ? "Hide face boxes" : "Show face boxes"}
+          </button>
+          {faceOverlayLoading ? <p role="status" className="mt-1 text-xs text-ink/60">Loading face locations…</p> : null}
+          {faceOverlayError ? <p role="alert" className="mt-1 text-xs text-brick">{faceOverlayError}</p> : null}
+          {faceBoxesVisible && !faceOverlayLoading && !faceOverlayError && !facesAtPosition.length ? <p className="mt-1 text-xs text-ink/60">No face locations for this preview moment.</p> : null}
+        </div> : null}
         {result.kind === "video" && !playingVideo ? <Button type="button" variant="outline" onClick={() => setPlayingVideo(true)}>Play video</Button> : null}
         {result.kind === "audio" ? <audio ref={audioRef} controls preload="metadata" aria-label={`Play ${result.name}`} className="w-full"
           src={archiveApi.mediaStreamUrl(result.id)}

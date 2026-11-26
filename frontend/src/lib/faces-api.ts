@@ -164,6 +164,9 @@ export function buildEnrollmentEdits(
 
 export const facesApi = {
   status: () => request<FaceStatus>("/api/faces/status"),
+  searchPeople: async () => (await request<{
+    people: Array<Pick<FacePerson, "id" | "display_name">>;
+  }>("/api/faces/search-people")).people,
   preview: (root_id: string, relative_path: string) => request<EnrollmentJob>(
     "/api/faces/enrollment/preview",
     json("POST", { root_id, relative_path }),

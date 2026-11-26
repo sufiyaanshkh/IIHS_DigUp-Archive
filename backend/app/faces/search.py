@@ -91,6 +91,8 @@ def search_appearances(
     limit: int,
     offset: int = 0,
     candidate_keys: tuple[tuple[str, str, int, int], ...] | None = None,
+    modified_from_ns: int | None = None,
+    modified_before_ns: int | None = None,
 ) -> tuple[list[dict], int]:
     if people_mode not in {"all", "any"}:
         raise ValueError("people_mode must be all or any")
@@ -101,7 +103,8 @@ def search_appearances(
         _validate_people(connection, filters)
         if candidate_keys is None:
             rows, total = _search_rows(
-                connection, selected_ids, excluded_ids, people_mode, limit, offset
+                connection, selected_ids, excluded_ids, people_mode, limit, offset,
+                modified_from_ns, modified_before_ns,
             )
         else:
             keys = tuple(dict.fromkeys(candidate_keys))
@@ -113,6 +116,8 @@ def search_appearances(
                     excluded_ids,
                     people_mode,
                     keys[start:start + 100],
+                    modified_from_ns,
+                    modified_before_ns,
                 ))
             matching.sort(key=lambda row: (row["mtime_ns"], row["media_id"]), reverse=True)
             total = len(matching)
@@ -121,14 +126,22 @@ def search_appearances(
     return appearances, total
 
 
-def _search_rows(connection, selected_ids, excluded_ids, people_mode, limit, offset):
+def _search_rows(
+    connection, selected_ids, excluded_ids, people_mode, limit, offset,
+    modified_from_ns, modified_before_ns,
+):
     rows, total = _search_query(
-        connection, selected_ids, excluded_ids, people_mode, limit=limit, offset=offset
+        connection, selected_ids, excluded_ids, people_mode,
+        limit=limit, offset=offset,
+        modified_from_ns=modified_from_ns, modified_before_ns=modified_before_ns,
     )
     return rows, total
 
 
-def _search_candidate_rows(connection, selected_ids, excluded_ids, people_mode, keys):
+def _search_candidate_rows(
+    connection, selected_ids, excluded_ids, people_mode, keys,
+    modified_from_ns, modified_before_ns,
+):
     if not keys:
         return []
     values = ",".join("(?,?,?,?)" for _ in keys)
@@ -144,6 +157,8 @@ def _search_candidate_rows(connection, selected_ids, excluded_ids, people_mode, 
         people_mode,
         cte=cte,
         params=params,
+        modified_from_ns=modified_from_ns,
+        modified_before_ns=modified_before_ns,
     )
     return rows
 
@@ -158,6 +173,8 @@ def _search_query(
     params=(),
     limit=None,
     offset=0,
+    modified_from_ns=None,
+    modified_before_ns=None,
 ):
     filters = tuple(dict.fromkeys((*selected_ids, *excluded_ids))) if selected_ids else ()
     where = [
@@ -174,7 +191,10 @@ def _search_query(
         )
     if filters:
         where.append(f"d.person_id IN ({','.join('?' for _ in filters)})")
-        query_params.extend(filters)
+    if modified_from_ns is not None:
+        where.append("m.mtime_ns>=?")
+    if modified_before_ns is not None:
+        where.append("m.mtime_ns<?")
     included = (
         f"COUNT(DISTINCT CASE WHEN d.person_id IN "
         f"({','.join('?' for _ in selected_ids)}) THEN d.person_id END)"
@@ -219,6 +239,10 @@ def _search_query(
     if excluded_ids:
         query_params.extend(excluded_ids)
     query_params.extend(filters)
+    if modified_from_ns is not None:
+        query_params.append(modified_from_ns)
+    if modified_before_ns is not None:
+        query_params.append(modified_before_ns)
     if limit is not None:
         select += " LIMIT ? OFFSET ?"
         query_params.extend((limit, offset))

@@ -73,6 +73,7 @@ class ArchiveContractTests(unittest.TestCase):
             "/api/indexing/backfill": {"post"},
             "/api/media/{handle}": {"get"},
             "/api/media/{handle}/faces": {"get"},
+            "/api/media/{handle}/faces/{person_id}/reject": {"post"},
             "/api/media/{handle}/image-metadata": {"get"},
             "/api/media/{handle}/checksum": {"get"},
             "/api/media/{handle}/preview": {"get"},

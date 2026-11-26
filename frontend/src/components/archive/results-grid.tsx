@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { AudioLines, Code2, FileText, Image as ImageIcon, Search, Video } from "lucide-react";
 import { useState } from "react";
 import type { ArchiveResult } from "@/lib/archive-types";
@@ -15,6 +16,9 @@ type Props = {
   error: string | null;
   showExamples: boolean;
   onExample: (query: string) => void;
+  canRejectPersonMatch?: boolean;
+  onRejectPersonMatch?: (result: ArchiveResult, personId: string) => void;
+  showVideoMomentAction?: boolean;
 };
 
 const kindIcon = {
@@ -35,7 +39,7 @@ const examples = [
   { text: "slides about the budget", kind: "document" },
 ] as const;
 
-export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, loading, error, showExamples, onExample }: Props) {
+export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, loading, error, showExamples, onExample, canRejectPersonMatch = false, onRejectPersonMatch, showVideoMomentAction = false }: Props) {
   if (loading && !results.length) {
     return <div className="flex min-h-full items-center justify-center px-6 text-sm text-ink/55" role="status">Searching the archive…</div>;
   }
@@ -71,8 +75,8 @@ export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, 
         const Icon = kindIcon[result.kind];
         const selected = result.id === selectedId;
         return (
+          <article key={result.id} className="min-w-0 rounded-lg p-2 transition-colors hover:bg-sand-deep/35">
           <button
-            key={result.id}
             type="button"
             aria-pressed={selected}
             aria-label={`${result.name}, ${result.folder}, DigUp ranking score ${result.score}`}
@@ -84,7 +88,8 @@ export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, 
                 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
               if (!delta) return;
               event.preventDefault();
-              const buttons = Array.from(event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button[data-result]") ?? []);
+              const container = event.currentTarget.parentElement?.parentElement ?? event.currentTarget.parentElement;
+              const buttons = Array.from(container?.querySelectorAll<HTMLButtonElement>("button[data-result]") ?? []);
               let next = Math.max(0, Math.min(results.length - 1, index + delta));
               if (event.key === "ArrowUp" || event.key === "ArrowDown") {
                 const current = event.currentTarget.getBoundingClientRect();
@@ -100,7 +105,7 @@ export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, 
               buttons[next]?.focus();
             }}
             data-result
-            className={`group min-w-0 rounded-lg p-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick ${selected ? "bg-warm-sand ring-2 ring-brick" : "hover:bg-sand-deep/35"}`}
+            className={`group block w-full min-w-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick ${selected ? "rounded-md bg-warm-sand ring-2 ring-brick" : ""}`}
           >
             <div className="relative aspect-[4/3] overflow-hidden rounded-md bg-sand-deep/40">
               <ResultThumbnail key={result.preview_url ?? ""} result={result} />
@@ -116,6 +121,20 @@ export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, 
               <p title={result.folder} className="truncate text-sm text-ink/70">{result.folder}</p>
             </div>
           </button>
+          {result.people?.length ? <div className="mt-2 flex flex-wrap gap-1 px-1">
+            {result.people.map((person) => <span key={person.id} className="inline-flex items-center gap-1 rounded-full bg-warm-sand px-2 py-1 text-[11px] text-ink">
+              <Link href={`/people/${encodeURIComponent(person.id)}`} className="font-medium hover:text-brick focus-visible:outline-2 focus-visible:outline-brick">{person.name}</Link>
+              {canRejectPersonMatch && onRejectPersonMatch ? <button type="button" aria-label={`Not this person: ${person.name}`}
+                onClick={() => onRejectPersonMatch(result, person.id)} className="text-brick hover:underline focus-visible:outline-2 focus-visible:outline-brick">
+                Not this person
+              </button> : null}
+            </span>)}
+          </div> : null}
+          {showVideoMomentAction && result.kind === "video" && result.frame_ms != null ? <button type="button"
+            onClick={() => onNavigate(result)} className="mt-2 px-1 text-xs font-medium text-brick hover:underline focus-visible:outline-2 focus-visible:outline-brick">
+            Open at this moment
+          </button> : null}
+          </article>
         );
       })}
     </div>

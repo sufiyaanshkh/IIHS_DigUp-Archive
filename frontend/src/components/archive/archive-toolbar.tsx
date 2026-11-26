@@ -4,13 +4,15 @@ import Image from "next/image";
 import Link from "next/link";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Activity, PanelRight, Search, Settings, Users, X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { searchSchema, type SearchValues } from "@/lib/search-schema";
 import type { EnginePrewarm, EngineStatus, IndexingStatus, SearchScope } from "@/lib/archive-types";
 import { useSearchStore } from "@/store/search-store";
 import { SessionActions } from "@/components/auth/session-actions";
+import { PeopleSearchPicker } from "@/components/archive/people-search-picker";
+import { trailingPersonMention } from "@/lib/face-search";
 
 type Props = {
   canManageArchive: boolean;
@@ -38,14 +40,23 @@ type Props = {
   onStopIndexing: () => void;
   onBackfillChange: (enabled: boolean) => void;
   indexingBusy: boolean;
+  facesEnabled: boolean;
+  facePeople: Array<{ id: string; display_name: string }>;
+  selectedPeople: string[];
+  excludedPeople: string[];
+  onPeopleChange: (people: string[]) => void;
+  onExcludedPeopleChange: (people: string[]) => void;
 };
 
-export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy }: Props) {
+export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy, facesEnabled, facePeople, selectedPeople, excludedPeople, onPeopleChange, onExcludedPeopleChange }: Props) {
   const query = useSearchStore((state) => state.query);
   const mode = useSearchStore((state) => state.mode);
   const setQuery = useSearchStore((state) => state.setQuery);
   const setMode = useSearchStore((state) => state.setMode);
   const composing = useRef(false);
+  const [peoplePickerOpen, setPeoplePickerOpen] = useState(false);
+  const [peoplePickerFilter, setPeoplePickerFilter] = useState("");
+  const [activePeopleIndex, setActivePeopleIndex] = useState(0);
   const { register, control, setValue, formState: { errors } } = useForm<SearchValues>({
     resolver: zodResolver(searchSchema),
     mode: "onChange",
@@ -59,6 +70,43 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
     pending: counts.pending + root.pending,
     failed: counts.failed + root.failed,
   }), { indexed: 0, pending: 0, failed: 0 });
+  const peopleOptions = facesEnabled ? facePeople.filter((person) =>
+    person.display_name.toLocaleLowerCase().includes(peoplePickerFilter.toLocaleLowerCase())
+    && !selectedPeople.includes(person.id) && !excludedPeople.includes(person.id),
+  ).slice(0, 8) : [];
+  function addPerson(personId: string) {
+    if (!selectedPeople.includes(personId) && !excludedPeople.includes(personId) && selectedPeople.length + excludedPeople.length < 10) {
+      onPeopleChange([...selectedPeople, personId]);
+    }
+    setPeoplePickerOpen(false);
+    setPeoplePickerFilter("");
+  }
+  function toggleExcludedPerson(personId: string) {
+    if (excludedPeople.includes(personId)) {
+      onExcludedPeopleChange(excludedPeople.filter((id) => id !== personId));
+      onPeopleChange([...selectedPeople, personId]);
+    } else {
+      onPeopleChange(selectedPeople.filter((id) => id !== personId));
+      onExcludedPeopleChange([...excludedPeople, personId]);
+    }
+  }
+  function removePerson(personId: string) {
+    onPeopleChange(selectedPeople.filter((id) => id !== personId));
+    onExcludedPeopleChange(excludedPeople.filter((id) => id !== personId));
+  }
+  function updateQuery(value: string) {
+    const mention = facesEnabled ? trailingPersonMention(value) : null;
+    if (mention) {
+      setValue("query", mention.query);
+      setQuery(mention.query);
+      setPeoplePickerFilter(mention.filter);
+      setActivePeopleIndex(0);
+      setPeoplePickerOpen(true);
+    } else {
+      setQuery(value);
+      setPeoplePickerOpen(false);
+    }
+  }
 
   return (
     <div className="shrink-0 border-b border-rule-grey/50 bg-white">
@@ -79,12 +127,35 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
             onChange={(event) => {
               void field.onChange(event);
               if (!composing.current && !("isComposing" in event.nativeEvent && event.nativeEvent.isComposing === true)) {
-                setQuery(event.target.value);
+                updateQuery(event.target.value);
               }
             }}
             onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={(event) => { composing.current = false; setQuery(event.currentTarget.value); }}
+            onCompositionEnd={(event) => { composing.current = false; updateQuery(event.currentTarget.value); }}
             onKeyDown={(event) => {
+              if (peoplePickerOpen && !event.nativeEvent.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+                if (event.key === "ArrowDown" && peopleOptions.length) {
+                  event.preventDefault();
+                  setActivePeopleIndex((index) => (index + 1) % peopleOptions.length);
+                  return;
+                }
+                if (event.key === "ArrowUp" && peopleOptions.length) {
+                  event.preventDefault();
+                  setActivePeopleIndex((index) => (index + peopleOptions.length - 1) % peopleOptions.length);
+                  return;
+                }
+                if (event.key === "Enter" && peopleOptions[activePeopleIndex]) {
+                  event.preventDefault();
+                  addPerson(peopleOptions[activePeopleIndex].id);
+                  setValue("query", value ?? "");
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setPeoplePickerOpen(false);
+                  return;
+                }
+              }
               if (event.key === "Escape" && !event.nativeEvent.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && query) {
                 event.preventDefault();
                 setValue("query", "");
@@ -117,6 +188,12 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
             <option value="keyword">Keyword</option>
           </select>
         </label>
+        <PeopleSearchPicker enabled={facesEnabled} people={facePeople} query={query}
+          included={selectedPeople} excluded={excludedPeople} open={peoplePickerOpen}
+          filter={peoplePickerFilter} activeIndex={activePeopleIndex}
+          onAdd={addPerson} onExclude={toggleExcludedPerson} onRemove={removePerson}
+          onSelectIndex={setActivePeopleIndex} onClose={() => setPeoplePickerOpen(false)}
+          onQueryChange={(nextQuery) => { setValue("query", nextQuery); setQuery(nextQuery); }} />
         {canManageArchive ? <select aria-label="Search scope" value={scope}
           onChange={(event) => onScopeChange(event.target.value as SearchScope)}
           className="h-10 rounded-md border border-rule-grey/60 bg-white px-2 text-sm text-ink/80 focus-visible:outline-2 focus-visible:outline-brick">

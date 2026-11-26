@@ -8,6 +8,14 @@ export type PersonSearchFilters = {
   people_mode?: "all" | "any";
   exclude_people?: string[];
   offset?: number;
+  modified_from?: string;
+  modified_to?: string;
+};
+export type FaceOverlayItem = {
+  person_id: string;
+  name: string;
+  bbox: [number, number, number, number];
+  frame_ms: number | null;
 };
 
 export type SearchHit = {

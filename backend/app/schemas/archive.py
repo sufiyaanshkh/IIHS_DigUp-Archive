@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
@@ -20,6 +21,8 @@ class SearchRequest(BaseModel):
     people_mode: Literal["all", "any"] = "all"
     exclude_people: list[str] = Field(default_factory=list, max_length=10)
     offset: int = Field(default=0, ge=0, le=10_000_000)
+    modified_from: date | None = None
+    modified_to: date | None = None
 
     @model_validator(mode="after")
     def search_query_or_people_filter_required(self) -> SearchRequest:
@@ -32,6 +35,8 @@ class SearchRequest(BaseModel):
             raise ValueError("exclude_people cannot contain duplicate ids")
         if set(self.people) & set(self.exclude_people):
             raise ValueError("A person cannot be both included and excluded")
+        if self.modified_from and self.modified_to and self.modified_from > self.modified_to:
+            raise ValueError("modified_from must not be after modified_to")
         return self
 
 

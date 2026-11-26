@@ -6,17 +6,26 @@ import { ArchiveToolbar } from "@/components/archive/archive-toolbar";
 import { PreviewPane } from "@/components/archive/preview-pane";
 import { ResultsGrid } from "@/components/archive/results-grid";
 import { ResultFilters } from "@/components/archive/result-filters";
+import { PeopleFilters } from "@/components/archive/people-filters";
 import { StatusBar } from "@/components/archive/status-bar";
 import { ArchiveSectionNav } from "@/components/archive/archive-section-nav";
 import { archiveApi, ArchiveApiError } from "@/lib/archive-api";
 import { kindsForFilter, resultKinds, toArchiveResult, type ArchiveResult, type ResultFilter, type SearchScope } from "@/lib/archive-types";
 import { useSearchStore } from "@/store/search-store";
 import type { AuthenticatedUser } from "@/lib/server-session";
+import { facesApi } from "@/lib/faces-api";
+import { parseFaceSearchUrl, personSearchBanner, replaceFaceSearchUrl } from "@/lib/face-search";
 
 export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const query = useSearchStore((state) => state.query);
   const mode = useSearchStore((state) => state.mode);
   const setQuery = useSearchStore((state) => state.setQuery);
+  const people = useSearchStore((state) => state.people);
+  const excludePeople = useSearchStore((state) => state.excludePeople);
+  const peopleMode = useSearchStore((state) => state.peopleMode);
+  const setPeople = useSearchStore((state) => state.setPeople);
+  const setExcludePeople = useSearchStore((state) => state.setExcludePeople);
+  const setPeopleMode = useSearchStore((state) => state.setPeopleMode);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<ResultFilter>("all");
   const [scope, setScope] = useState<SearchScope>("archive");
@@ -28,14 +37,58 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const detailsRef = useRef<HTMLDivElement>(null);
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [resultLimit, setResultLimit] = useState(100);
+  const [urlStateLoaded, setUrlStateLoaded] = useState(false);
   const previousIndexState = useRef<string | undefined>(undefined);
   const canManageArchive = ["SUPER_ADMIN", "ADMIN", "ARCHIVE_OPERATOR"].includes(user.role);
+  const canSearchPeople = ["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role);
   const typedQuery = query.trim();
   const codePrefix = canManageArchive && /^code:/i.test(typedQuery);
   const effectiveScope = scope === "code" || codePrefix ? "code" : "archive";
   const searchQuery = codePrefix ? typedQuery.replace(/^code:\s*/i, "").trim() : typedQuery;
-  const weakerKey = JSON.stringify([typedQuery, mode, effectiveScope, filter, resultLimit]);
+  const weakerKey = JSON.stringify([typedQuery, mode, effectiveScope, filter, resultLimit, people, excludePeople, peopleMode]);
   const showWeaker = expandedWeakerKey === weakerKey;
+  const faceStatus = useQuery({
+    queryKey: ["face-search-status"],
+    queryFn: facesApi.status,
+    enabled: canSearchPeople,
+    retry: false,
+  });
+  const facesEnabled = canSearchPeople && faceStatus.data?.enabled === true;
+  const facePeopleQuery = useQuery({
+    queryKey: ["face-search-people"],
+    queryFn: facesApi.searchPeople,
+    enabled: facesEnabled,
+    retry: false,
+  });
+  const facePeople = facePeopleQuery.data ?? [];
+  const faceControlsEnabled = facesEnabled && effectiveScope === "archive";
+  const activePeople = faceControlsEnabled ? people : [];
+  const activeExcludedPeople = faceControlsEnabled ? excludePeople : [];
+  const personFilters = activePeople.length || activeExcludedPeople.length ? {
+    people: activePeople,
+    people_mode: peopleMode,
+    exclude_people: activeExcludedPeople,
+  } : undefined;
+  const urlState = useMemo(() => ({ people, excludePeople, peopleMode }), [people, excludePeople, peopleMode]);
+
+  useEffect(() => {
+    const state = parseFaceSearchUrl(window.location.search);
+    setPeople(canSearchPeople ? state.people : []);
+    setExcludePeople(canSearchPeople ? state.excludePeople : []);
+    setPeopleMode(state.peopleMode);
+    const frame = window.requestAnimationFrame(() => setUrlStateLoaded(true));
+    return () => window.cancelAnimationFrame(frame);
+  }, [canSearchPeople, setExcludePeople, setPeople, setPeopleMode, setQuery]);
+
+  useEffect(() => {
+    if (!urlStateLoaded) return;
+    const next = replaceFaceSearchUrl(window.location.search, urlState);
+    const current = window.location.search.replace(/^\?/, "");
+    if (next !== current) {
+      const suffix = next ? `?${next}` : "";
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}${suffix}${window.location.hash}`);
+    }
+  }, [urlState, urlStateLoaded]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(typedQuery), 120);
@@ -58,29 +111,41 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
     }
     previousIndexState.current = current;
   }, [indexing.data?.state, queryClient]);
-  const searchEnabled = searchQuery.length > 0 && searchQuery.length <= 500 && health.data?.digup_cli_available === true;
+  const searchEnabled = urlStateLoaded && (searchQuery.length > 0 && searchQuery.length <= 500 || Boolean(personFilters))
+    && health.data?.digup_cli_available === true;
+  const textSearchEnabled = urlStateLoaded && searchQuery.length > 0 && searchQuery.length <= 500
+    && health.data?.digup_cli_available === true;
   const settled = typedQuery === debouncedQuery;
+  const peopleQueryKey = personFilters ? [personFilters] : [];
   const prefixAll = useQuery({
-    queryKey: ["archive-search", searchQuery, "prefix", effectiveScope, resultLimit],
-    queryFn: ({ signal }) => archiveApi.search(searchQuery, "keyword", effectiveScope, null, resultLimit, true, signal),
-    enabled: searchEnabled,
+    queryKey: ["archive-search", searchQuery, "prefix", effectiveScope, resultLimit, ...peopleQueryKey],
+    queryFn: ({ signal }) => personFilters
+      ? archiveApi.search(searchQuery, "keyword", effectiveScope, null, resultLimit, true, signal, personFilters)
+      : archiveApi.search(searchQuery, "keyword", effectiveScope, null, resultLimit, true, signal),
+    enabled: textSearchEnabled,
     retry: false,
   });
   const prefixFiltered = useQuery({
-    queryKey: ["archive-search", searchQuery, "prefix", effectiveScope, resultLimit, filter],
-    queryFn: ({ signal }) => archiveApi.search(searchQuery, "keyword", "archive", kindsForFilter(filter), resultLimit, true, signal),
-    enabled: searchEnabled && effectiveScope === "archive" && filter !== "all",
+    queryKey: ["archive-search", searchQuery, "prefix", effectiveScope, resultLimit, filter, ...peopleQueryKey],
+    queryFn: ({ signal }) => personFilters
+      ? archiveApi.search(searchQuery, "keyword", "archive", kindsForFilter(filter), resultLimit, true, signal, personFilters)
+      : archiveApi.search(searchQuery, "keyword", "archive", kindsForFilter(filter), resultLimit, true, signal),
+    enabled: textSearchEnabled && effectiveScope === "archive" && filter !== "all",
     retry: false,
   });
   const finalAll = useQuery({
-    queryKey: ["archive-search", searchQuery, mode, effectiveScope, resultLimit],
-    queryFn: ({ signal }) => archiveApi.search(searchQuery, mode, effectiveScope, null, resultLimit, false, signal),
+    queryKey: ["archive-search", searchQuery, mode, effectiveScope, resultLimit, ...peopleQueryKey],
+    queryFn: ({ signal }) => personFilters
+      ? archiveApi.search(searchQuery, mode, effectiveScope, null, resultLimit, false, signal, personFilters)
+      : archiveApi.search(searchQuery, mode, effectiveScope, null, resultLimit, false, signal),
     enabled: searchEnabled && settled,
     retry: false,
   });
   const finalFiltered = useQuery({
-    queryKey: ["archive-search", searchQuery, mode, effectiveScope, resultLimit, filter],
-    queryFn: ({ signal }) => archiveApi.search(searchQuery, mode, "archive", kindsForFilter(filter), resultLimit, false, signal),
+    queryKey: ["archive-search", searchQuery, mode, effectiveScope, resultLimit, filter, ...peopleQueryKey],
+    queryFn: ({ signal }) => personFilters
+      ? archiveApi.search(searchQuery, mode, "archive", kindsForFilter(filter), resultLimit, false, signal, personFilters)
+      : archiveApi.search(searchQuery, mode, "archive", kindsForFilter(filter), resultLimit, false, signal),
     enabled: searchEnabled && settled && effectiveScope === "archive" && filter !== "all",
     retry: false,
   });
@@ -114,6 +179,15 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
       void queryClient.invalidateQueries({ queryKey: ["archive-search"] });
     },
   });
+  const rejectPersonMatch = useMutation({
+    mutationFn: ({ handle, personId }: { handle: string; personId: string }) =>
+      archiveApi.rejectPersonMatch(handle, personId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["archive-search"] });
+      void queryClient.invalidateQueries({ queryKey: ["person-gallery"] });
+      void queryClient.invalidateQueries({ queryKey: ["media-faces"] });
+    },
+  });
 
   const allStrongResults = allSearch.isError ? [] : allSearch.data?.hits.slice(0, allSearch.data.strong) ?? [];
   const allShownResults = useMemo(() => search.data?.hits.map(toArchiveResult) ?? [], [search.data]);
@@ -121,6 +195,13 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const weakerCount = allShownResults.length - strongCount;
   const results = showWeaker ? allShownResults : allShownResults.slice(0, strongCount);
   const selectedResult = results.find((result) => result.id === selected) ?? results[0];
+  const selectedIsPhoto = selectedResult?.kind === "image" || selectedResult?.kind === "screenshot" || selectedResult?.kind === "video";
+  const faceOverlay = useQuery({
+    queryKey: ["media-faces", selectedResult?.id],
+    queryFn: () => archiveApi.mediaFaces(selectedResult!.id),
+    enabled: facesEnabled && Boolean(personFilters) && Boolean(selectedResult) && selectedIsPhoto,
+    retry: false,
+  });
   const metadata = useQuery({
     queryKey: ["archive-media", selectedResult?.id],
     queryFn: () => archiveApi.mediaMetadata(selectedResult!.id),
@@ -149,6 +230,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const metadataErrorText = metadata.error instanceof ArchiveApiError
     ? metadata.error.status === 404 ? "This result link has expired. Search again to refresh it." : metadata.error.message
     : metadata.error instanceof Error ? metadata.error.message : null;
+  const personSearchNotice = personSearchBanner(search.data ?? {});
 
   return (
     <main className="bg-sand-deep/70 p-2 sm:p-3">
@@ -193,13 +275,42 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
           onStopIndexing={() => stopIndexing.mutate()}
           onBackfillChange={(enabled) => setBackfill.mutate(enabled)}
           indexingBusy={startIndexing.isPending || stopIndexing.isPending || setBackfill.isPending}
+          facesEnabled={faceControlsEnabled}
+          facePeople={facePeople}
+          selectedPeople={people}
+          excludedPeople={excludePeople}
+          onPeopleChange={setPeople}
+          onExcludedPeopleChange={setExcludePeople}
         />
         <ArchiveSectionNav active="search" />
         {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 px-4 py-3 text-sm text-ink/70">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
+        {faceControlsEnabled && personFilters ? <PeopleFilters
+          facets={search.data?.people_facets ?? []}
+          included={activePeople}
+          excluded={activeExcludedPeople}
+          mode={peopleMode}
+          onToggle={(personId) => {
+            if (activePeople.includes(personId)) setPeople(activePeople.filter((id) => id !== personId));
+            else if (activePeople.length + activeExcludedPeople.length < 10) {
+              setExcludePeople(activeExcludedPeople.filter((id) => id !== personId));
+              setPeople([...activePeople, personId]);
+            }
+          }}
+          onExclude={(personId) => {
+            if (activeExcludedPeople.includes(personId)) setExcludePeople(activeExcludedPeople.filter((id) => id !== personId));
+            else if (activePeople.length + activeExcludedPeople.length < 10) {
+              setPeople(activePeople.filter((id) => id !== personId));
+              setExcludePeople([...activeExcludedPeople, personId]);
+            }
+          }}
+          onModeChange={setPeopleMode}
+        /> : null}
+        {faceControlsEnabled && personSearchNotice ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-ink/70">{personSearchNotice}</p> : null}
+        {rejectPersonMatch.error instanceof Error ? <p role="alert" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{rejectPersonMatch.error.message}</p> : null}
         {search.data?.warning || (finalShown && mode === "hybrid" && search.data && !search.data.meaning) ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{search.data?.warning ?? "Meaning search was not used; showing keyword results."}</p> : null}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <section ref={resultsRef} aria-label="Search results" className={`${compactDetails && previewOpen && selectedResult ? "hidden xl:block" : ""} min-h-0 min-w-0 flex-1 overflow-auto`}>
-            {results.length || !weakerCount ? <ResultsGrid results={results} selectedId={selectedResult?.id ?? ""} onSelect={(result) => {
+            {results.length || !weakerCount ? <ResultsGrid results={results} selectedId={selectedResult?.id ?? ""} canRejectPersonMatch={canSearchPeople && facesEnabled} onRejectPersonMatch={(result, personId) => rejectPersonMatch.mutate({ handle: result.id, personId })} onSelect={(result) => {
               setSelected(result.id);
               setPreviewOpen(true);
               setCompactDetails(true);
@@ -217,7 +328,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
               setCompactDetails(false);
               requestAnimationFrame(() => resultsRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus());
             }}>← Back to results</button>
-            <PreviewPane key={selectedResult.id} result={selectedResult} metadata={metadata.data} metadataLoading={metadata.isLoading} metadataError={metadataErrorText} imageMetadata={imageMetadata.data} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} />
+            <PreviewPane key={selectedResult.id} result={selectedResult} metadata={metadata.data} metadataLoading={metadata.isLoading} metadataError={metadataErrorText} imageMetadata={imageMetadata.data} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} faces={faceOverlay.data?.faces} faceOverlayEnabled={faceControlsEnabled && Boolean(personFilters)} faceOverlayLoading={faceOverlay.isLoading} faceOverlayError={faceOverlay.error instanceof Error ? faceOverlay.error.message : null} />
           </div> : null}
         </div>
         <StatusBar resultCount={allShownResults.length} query={typedQuery} engineReady={Boolean(engineReady)} backendUnavailable={health.isError || (health.isSuccess && !health.data.digup_cli_available)} indexedFiles={indexedFiles} searchError={searchError ?? countsError} />

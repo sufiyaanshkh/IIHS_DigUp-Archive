@@ -6,6 +6,7 @@ import mimetypes
 import os
 import stat
 import sqlite3
+from datetime import datetime, time, timedelta, timezone
 from collections import Counter
 from contextlib import closing
 from urllib.parse import quote
@@ -178,6 +179,18 @@ async def _person_search(body: SearchRequest, request: Request, session: Authent
         return fallback
 
 
+def _modified_bounds(body: SearchRequest) -> tuple[int | None, int | None]:
+    modified_from_ns = (
+        int(datetime.combine(body.modified_from, time.min, timezone.utc).timestamp() * 1_000_000_000)
+        if body.modified_from else None
+    )
+    modified_before_ns = (
+        int(datetime.combine(body.modified_to + timedelta(days=1), time.min, timezone.utc).timestamp() * 1_000_000_000)
+        if body.modified_to else None
+    )
+    return modified_from_ns, modified_before_ns
+
+
 async def _text_search_without_people(
     body: SearchRequest,
     adapter,
@@ -219,6 +232,7 @@ async def _text_person_search(
 ) -> dict:
     try:
         roots = verified_search_roots(adapter.settings)
+        modified_from_ns, modified_before_ns = _modified_bounds(body)
         for search_limit in (120, 500, 2000):
             raw = await adapter.search_candidates(
                 body.query, body.kinds, body.mode, search_limit,
@@ -235,6 +249,8 @@ async def _text_person_search(
                 exclude_people=tuple(body.exclude_people),
                 limit=2000,
                 candidate_keys=tuple(key for key in hit_keys if key is not None),
+                modified_from_ns=modified_from_ns,
+                modified_before_ns=modified_before_ns,
             )
             by_key = {
                 (item["root_id"], item["relative_path"], item["size"], item["mtime_ns"]): item
@@ -302,6 +318,7 @@ def _person_gallery(
     face_service,
     session: AuthenticatedSession,
 ) -> dict:
+    modified_from_ns, modified_before_ns = _modified_bounds(body)
     appearances, total = search_appearances(
         face_service.config,
         people_ids=tuple(body.people),
@@ -309,6 +326,8 @@ def _person_gallery(
         exclude_people=tuple(body.exclude_people),
         limit=body.limit,
         offset=body.offset,
+        modified_from_ns=modified_from_ns,
+        modified_before_ns=modified_before_ns,
     )
     current = attach_current_index_paths(adapter.settings, appearances)
     hits = []
@@ -696,6 +715,46 @@ def media_faces(
                 mtime_ns=metadata.st_mtime_ns,
             )
         }
+    except MediaNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MediaForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+
+
+@router.post("/media/{handle}/faces/{person_id}/reject")
+def reject_media_person_match(
+    handle: str,
+    person_id: str,
+    request: Request,
+    session: AuthenticatedSession = Depends(
+        require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+    ),
+    _csrf: None = Depends(require_csrf),
+):
+    face_service = getattr(request.app.state, "faces", None)
+    if face_service is None:
+        raise HTTPException(status_code=503, detail="People matches are unavailable")
+    try:
+        reference = _authorized_media(request, handle, session)
+        if reference.hit.get("kind") not in {"image", "screenshot", "video"}:
+            raise HTTPException(status_code=422, detail="This media type has no face matches")
+        metadata = reference.path.stat()
+        relative_path = reference.path.relative_to(reference.root).as_posix()
+        count = face_service.reject_search_match(
+            actor_user_id=session.user_id,
+            request_id=getattr(request.state, "request_id", None),
+            root_id=source_root_id(reference.root),
+            relative_path=relative_path,
+            size=metadata.st_size,
+            mtime_ns=metadata.st_mtime_ns,
+            person_id=person_id,
+        )
+        audit_action(request, session, "faces.search_match_rejected")
+        return {"rejected": True, "count": count}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Person match was not found") from exc
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
