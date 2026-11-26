@@ -3,3 +3,13 @@ argon2-cffi>=23.1,<26
 fastapi>=0.115,<1
 httpx2==2.16.2
 uvicorn>=0.30,<1
+# Headless ONNX inference for the YuNet detector and SFace recognizer.
+opencv-python-headless>=4.10,<6
+# Numeric arrays for OpenCV image and embedding operations.
+numpy>=2,<3
+# Image decoding and EXIF orientation support for enrollment photos.
+Pillow>=11,<13
+# HEIC image decoding through Pillow for enrollment photos.
+pillow-heif>=1.1,<2
+# AES-GCM encryption for stored biometric embeddings and crops.
+cryptography>=44,<51

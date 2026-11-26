@@ -21,6 +21,7 @@ from app.auth.oidc import OIDCFlowSessionMiddleware
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.engine.supervisor import DigUpAdapter
+from app.faces.config import enabled_from_env
 from app.settings.routes import router as settings_router
 from app.settings.service import SettingsService
 
@@ -59,11 +60,20 @@ def create_app(
         archive_engine.settings = archive_settings.engine_settings()
         archive_engine.search_process.settings = archive_engine.settings
         archive_engine.index_job.settings = archive_engine.settings
+    face_service = None
+    if enabled_from_env():
+        from app.faces.config import FacesConfig
+        from app.faces.routes import create_router as create_faces_router
+        from app.faces.service import FaceService
+
+        face_service = FaceService(FacesConfig.from_env())
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        migrate(db_path)
         try:
+            migrate(db_path)
+            if face_service is not None:
+                face_service.initialize()
             yield
         finally:
             await archive_engine.close()
@@ -75,12 +85,15 @@ def create_app(
     application.state.oauth = None
     application.state.digup = archive_engine
     application.state.settings_service = archive_settings
+    application.state.faces = face_service
     register_oauth(application, config)
     application.include_router(auth_router)
     application.include_router(local_auth_router)
     application.include_router(admin_router)
     application.include_router(archive_router)
     application.include_router(settings_router)
+    if face_service is not None:
+        application.include_router(create_faces_router(face_service))
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):

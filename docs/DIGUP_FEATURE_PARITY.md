@@ -17,7 +17,7 @@ Counts are mutually exclusive by status. “Missing” is the sum of Not impleme
 
 | Total verified rows | Implemented and tested | Implemented but not verified | Partial | Missing | Native-required (subset of missing) |
 |---:|---:|---:|---:|---:|---:|
-| 49 | 3 | 0 | 23 | 23 | 10 |
+| 50 | 3 | 0 | 24 | 23 | 10 |
 
 The missing total comprises 8 Not implemented, 10 Requires native macOS integration, and 5 Blocked. Partial rows include connected functionality that does not yet satisfy the full desktop workflow.
 
@@ -99,6 +99,7 @@ Source abbreviations (links point to actual files):
 | 47 Portable panel/tray preferences | T `set_center_panel`/`set_tray_click`, TS handlers; choice → Wayland placement or Windows tray click behavior | No browser equivalent | Linux Wayland or Windows native shell; not macOS functionality | Not implemented | Platform-specific placement and tray action |
 | 48 Code editor preference | S `CodeSettings`, [CodeEditors.swift](../backend/engine/DigUp/Sources/DigUpApp/CodeEditors.swift), T `set_code_editor`; editor → open at line | settings UI states desktop preference is unavailable | Native editor discovery and local filesystem | Requires native macOS integration | Installed/running editor selection and line/cell opening |
 | 49 Licenses/about | [App.swift](../backend/engine/DigUp/Sources/DigUpApp/App.swift) `makeMainMenu`, T `open_licenses`; action → native about/licenses | No equivalent verified in archive UI | Packaged license information; browser can link | Not implemented | Accurate version/license links and offline availability |
+| 50 Employee face enrolment and person search | Plan 11, F1–F8; enrolled profile photos → audited person search over archive images/videos | F1 foundation only: disabled-by-default service, separate encrypted database, model adapter/download manifest and authenticated status; enrolment, scanning, review, person search and UI are not implemented yet | OpenCV Zoo YuNet/SFace models, isolated SQLite and role-gated API; never writes the DigUp index | Partially implemented | `test_faces_foundation.py` covers schema, file modes, AES-GCM, feature-off route/import behavior, status access, fake adapter and model checksum handling; no real faces or model inference |
 
 ## Phase 2 search batch
 
