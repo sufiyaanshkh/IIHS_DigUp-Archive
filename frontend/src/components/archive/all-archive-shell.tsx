@@ -44,14 +44,24 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
   const canManage = user.role === "SUPER_ADMIN" || user.role === "ADMIN" || user.role === "ARCHIVE_OPERATOR";
   const canManageUsers = user.role === "SUPER_ADMIN" || user.role === "ADMIN";
 
+  const sourceListing = useQuery({
+    queryKey: ["all-archive-sources"],
+    queryFn: ({ signal }) => archiveApi.browseArchive(new URLSearchParams(), signal),
+    retry: false,
+  });
+  const sources = sourceListing.data?.sources ?? [];
+  const firstAvailableSourceId = sources.find((item) => item.available)?.id ?? null;
+  const effectiveSourceId = sourceId ?? firstAvailableSourceId;
+  const effectiveFolder = !sourceId && effectiveSourceId ? "." : folder;
+
   useEffect(() => {
     const timer = window.setTimeout(() => { setQuery(text.trim()); setOffset(0); }, 250);
     return () => window.clearTimeout(timer);
   }, [text]);
 
   const params = useMemo(() => {
-    const value = new URLSearchParams({ folder, limit: "50", offset: String(offset), sort, direction });
-    if (sourceId) value.set("source_id", sourceId);
+    const value = new URLSearchParams({ folder: effectiveFolder, limit: "50", offset: String(offset), sort, direction });
+    if (effectiveSourceId) value.set("source_id", effectiveSourceId);
     if (query) value.set("q", query);
     if (mediaType) value.set("media_type", mediaType);
     if (state) value.set("state", state);
@@ -61,28 +71,18 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
     if (sizeRange === "medium") { value.set("min_size", String(1024 * 1024)); value.set("max_size", String(100 * 1024 * 1024)); }
     if (sizeRange === "large") value.set("min_size", String(100 * 1024 * 1024 + 1));
     return value;
-  }, [sourceId, folder, query, mediaType, state, extension, modifiedAfter, sizeRange, sort, direction, offset]);
-  const sourceListing = useQuery({
-    queryKey: ["all-archive-sources"],
-    queryFn: ({ signal }) => archiveApi.browseArchive(new URLSearchParams(), signal),
-    retry: false,
-  });
+  }, [effectiveSourceId, effectiveFolder, query, mediaType, state, extension, modifiedAfter, sizeRange, sort, direction, offset]);
   const listing = useQuery({
     queryKey: ["all-archive", params.toString()],
     queryFn: ({ signal }) => archiveApi.browseArchive(params, signal),
-    enabled: Boolean(sourceId),
+    enabled: Boolean(effectiveSourceId),
     retry: false,
   });
   useEffect(() => {
-    if (sourceId || !sourceListing.isSuccess) return;
-    const source = sourceListing.data.sources.find((item) => item.available);
-    if (!source) return;
-    setSourceId(source.id);
-    setFolder(".");
-    router.replace(`/all-archive?source=${encodeURIComponent(source.id)}`, { scroll: false });
-  }, [router, sourceId, sourceListing.data, sourceListing.isSuccess]);
+    if (sourceId || !sourceListing.isSuccess || !firstAvailableSourceId) return;
+    router.replace(`/all-archive?source=${encodeURIComponent(firstAvailableSourceId)}`, { scroll: false });
+  }, [router, sourceId, sourceListing.isSuccess, firstAvailableSourceId]);
   const data = listing.data;
-  const sources = sourceListing.data?.sources ?? data?.sources ?? [];
   const selected = data?.items.find((item) => item.id === selectedId) ?? null;
   const result = selected ? toArchiveResult(selected) : null;
   const metadata = useQuery({ queryKey: ["archive-media", selected?.id], queryFn: () => archiveApi.mediaMetadata(selected!.id), enabled: Boolean(selected), retry: false });
@@ -103,9 +103,9 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
     router.push(`/all-archive${params.size ? `?${params.toString()}` : ""}`, { scroll: false });
   };
   const navigateFolder = (nextFolder: string) => {
-    setFolder(nextFolder); setOffset(0); setSelectedId(null);
+    setSourceId(effectiveSourceId); setFolder(nextFolder); setOffset(0); setSelectedId(null);
     const params = new URLSearchParams();
-    if (sourceId) params.set("source", sourceId);
+    if (effectiveSourceId) params.set("source", effectiveSourceId);
     if (nextFolder !== ".") params.set("folder", nextFolder);
     router.push(`/all-archive?${params.toString()}`, { scroll: false });
   };
@@ -133,20 +133,20 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
         <aside aria-label="Archive sources and folders" className="hidden w-56 shrink-0 flex-col overflow-auto border-r border-rule-grey/40 bg-sand-light/65 p-3 md:flex lg:w-64">
           <p className="px-2 pb-2 text-xs font-semibold text-ink/60">Configured sources</p>
           {sources.map((source) => <button key={source.id} type="button" onClick={() => setLocation(source.id)} disabled={!source.available}
-            aria-current={source.id === sourceId && folder === "." ? "page" : undefined}
-            className={`mb-1 flex min-h-10 items-center gap-2 rounded-md px-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-brick ${source.id === sourceId ? "bg-warm-sand font-semibold text-brick" : "text-ink hover:bg-sand-deep/40"} disabled:cursor-not-allowed disabled:opacity-50`}>
+            aria-current={source.id === effectiveSourceId && effectiveFolder === "." ? "page" : undefined}
+            className={`mb-1 flex min-h-10 items-center gap-2 rounded-md px-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-brick ${source.id === effectiveSourceId ? "bg-warm-sand font-semibold text-brick" : "text-ink hover:bg-sand-deep/40"} disabled:cursor-not-allowed disabled:opacity-50`}>
             <Archive aria-hidden="true" className="size-4 shrink-0" /><span className="min-w-0 flex-1 truncate">{source.name}</span>
           </button>)}
           {sourceListing.isError ? <p className="px-2 text-sm text-ink/65">Could not load archive sources.</p> : sourceListing.isSuccess && !sources.length ? <p className="px-2 text-sm text-ink/65">No archive sources configured.</p> : null}
-          {sourceId ? <>
+          {effectiveSourceId ? <>
             <div className="my-3 border-t border-rule-grey/35" />
-            <button type="button" onClick={() => setLocation(sourceId)} aria-current={folder === "." ? "page" : undefined}
+            <button type="button" onClick={() => setLocation(effectiveSourceId)} aria-current={effectiveFolder === "." ? "page" : undefined}
               className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-sm font-medium text-ink hover:bg-sand-deep/40 focus-visible:outline-2 focus-visible:outline-brick">
               <Archive className="size-4 text-brick" />All files
             </button>
             {data?.breadcrumbs.slice(1).map((crumb, index) => <button key={crumb.relative_path} type="button"
               onClick={() => navigateFolder(crumb.relative_path)}
-              aria-current={crumb.relative_path === folder ? "page" : undefined}
+              aria-current={crumb.relative_path === effectiveFolder ? "page" : undefined}
               className="flex min-h-9 items-center gap-2 rounded-md px-2 text-left text-sm text-ink hover:bg-sand-deep/40 focus-visible:outline-2 focus-visible:outline-brick"
               style={{ paddingLeft: `${12 + (index + 1) * 12}px` }}>
               <span className="size-1.5 rounded-full bg-rule-grey" />{crumb.name}
@@ -177,7 +177,7 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
                 <p className="mt-1 text-xs text-ink/60">{data ? `${data.total.toLocaleString()} ${data.total === 1 ? "file" : "files"}` : "Browse files in configured source folders"}</p>
               </div>
               <div className="flex items-center gap-2">
-                <Button type="button" variant="ghost" size="icon" aria-label="Refresh archive" title="Refresh archive" onClick={() => void (sourceId ? listing.refetch() : sourceListing.refetch())}><RefreshCw className={`size-4 ${(sourceId ? listing.isFetching : sourceListing.isFetching) ? "animate-spin" : ""}`} /></Button>
+                <Button type="button" variant="ghost" size="icon" aria-label="Refresh archive" title="Refresh archive" onClick={() => void (effectiveSourceId ? listing.refetch() : sourceListing.refetch())}><RefreshCw className={`size-4 ${(effectiveSourceId ? listing.isFetching : sourceListing.isFetching) ? "animate-spin" : ""}`} /></Button>
                 <div className="flex rounded-md border border-rule-grey/50 p-0.5" aria-label="View mode">
                   <button type="button" aria-label="Grid view" aria-pressed={view === "grid"} onClick={() => setView("grid")} className={`grid size-8 place-items-center rounded-sm focus-visible:outline-2 focus-visible:outline-brick ${view === "grid" ? "bg-warm-sand text-brick" : "text-ink/65 hover:bg-sand-light"}`}><Grid2X2 className="size-4" /></button>
                   <button type="button" aria-label="List view" aria-pressed={view === "list"} onClick={() => setView("list")} className={`grid size-8 place-items-center rounded-sm focus-visible:outline-2 focus-visible:outline-brick ${view === "list" ? "bg-warm-sand text-brick" : "text-ink/65 hover:bg-sand-light"}`}><List className="size-4" /></button>
@@ -207,7 +207,7 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto">
-            {sourceId && listing.isLoading ? <div role="status" className="grid h-full place-items-center text-sm text-ink/65">Loading archive files…</div> : sourceId && listing.isError ? <div role="alert" className="grid h-full place-items-center px-6 text-center"><div><h2 className="font-semibold text-ink">Archive listing unavailable</h2><p className="mt-2 max-w-md text-sm text-ink/65">{error}</p><p className="mt-2 text-sm text-ink/65">Choose a configured source from the sidebar to return to its root folder.</p><Button className="mt-4" variant="outline" onClick={() => void listing.refetch()}>Try again</Button></div></div> : !sourceId && sourceListing.isLoading ? <div role="status" className="grid h-full place-items-center text-sm text-ink/65">Loading configured sources…</div> : !sourceId && sourceListing.isError ? <div role="alert" className="grid h-full place-items-center px-6 text-center"><div><h2 className="font-semibold text-ink">Archive sources unavailable</h2><p className="mt-2 text-sm text-ink/65">{sourceListing.error instanceof Error ? sourceListing.error.message : "Could not read configured sources."}</p><Button className="mt-4" variant="outline" onClick={() => void sourceListing.refetch()}>Try again</Button></div></div> : !sourceId ? <div className="grid h-full place-items-center px-6 text-center"><div><Archive className="mx-auto size-9 text-brick/70" /><h2 className="mt-3 font-semibold text-ink">No archive source available</h2><p className="mt-1 max-w-sm text-sm text-ink/65">Configure an available source folder in Settings to browse its files.</p><div className="mt-4 flex flex-wrap justify-center gap-2 md:hidden">{sources.map((source) => <Button key={source.id} type="button" variant="outline" disabled={!source.available} onClick={() => setLocation(source.id)}>{source.name}</Button>)}</div></div></div> : !data || (!data.items.length && !data.folders.length) ? <div className="grid h-full place-items-center px-6 text-center"><div><Archive className="mx-auto size-8 text-brick/65" /><h2 className="mt-3 font-semibold text-ink">{data?.total ? "No files on this page" : query || activeFilters ? "No files match these filters" : "No files in this folder"}</h2><p className="mt-1 text-sm text-ink/65">{query || activeFilters ? "Adjust or clear the filters to see more files." : "This available folder contains no supported files."}</p></div></div> : <>
+            {effectiveSourceId && listing.isLoading ? <div role="status" className="grid h-full place-items-center text-sm text-ink/65">Loading archive files…</div> : effectiveSourceId && listing.isError ? <div role="alert" className="grid h-full place-items-center px-6 text-center"><div><h2 className="font-semibold text-ink">Archive listing unavailable</h2><p className="mt-2 max-w-md text-sm text-ink/65">{error}</p><p className="mt-2 text-sm text-ink/65">Choose a configured source from the sidebar to return to its root folder.</p><Button className="mt-4" variant="outline" onClick={() => void listing.refetch()}>Try again</Button></div></div> : !effectiveSourceId && sourceListing.isLoading ? <div role="status" className="grid h-full place-items-center text-sm text-ink/65">Loading configured sources…</div> : !effectiveSourceId && sourceListing.isError ? <div role="alert" className="grid h-full place-items-center px-6 text-center"><div><h2 className="font-semibold text-ink">Archive sources unavailable</h2><p className="mt-2 text-sm text-ink/65">{sourceListing.error instanceof Error ? sourceListing.error.message : "Could not read configured sources."}</p><Button className="mt-4" variant="outline" onClick={() => void sourceListing.refetch()}>Try again</Button></div></div> : !effectiveSourceId ? <div className="grid h-full place-items-center px-6 text-center"><div><Archive className="mx-auto size-9 text-brick/70" /><h2 className="mt-3 font-semibold text-ink">No archive source available</h2><p className="mt-1 max-w-sm text-sm text-ink/65">Configure an available source folder in Settings to browse its files.</p><div className="mt-4 flex flex-wrap justify-center gap-2 md:hidden">{sources.map((source) => <Button key={source.id} type="button" variant="outline" disabled={!source.available} onClick={() => setLocation(source.id)}>{source.name}</Button>)}</div></div></div> : !data || (!data.items.length && !data.folders.length) ? <div className="grid h-full place-items-center px-6 text-center"><div><Archive className="mx-auto size-8 text-brick/65" /><h2 className="mt-3 font-semibold text-ink">{data?.total ? "No files on this page" : query || activeFilters ? "No files match these filters" : "No files in this folder"}</h2><p className="mt-1 text-sm text-ink/65">{query || activeFilters ? "Adjust or clear the filters to see more files." : "This available folder contains no supported files."}</p></div></div> : <>
               {data.folders.length ? <div className="border-b border-rule-grey/30 p-3 sm:p-4"><p className="mb-2 text-xs font-semibold text-ink/60">Folders</p><div className="flex flex-wrap gap-2">{data.folders.map((child) => <button key={child.relative_path} type="button" onClick={() => navigateFolder(child.relative_path)} className="inline-flex max-w-full items-center gap-2 rounded-md border border-rule-grey/45 bg-white px-3 py-2 text-sm text-ink hover:bg-sand-light focus-visible:outline-2 focus-visible:outline-brick"><Archive className="size-4 shrink-0 text-brick" /><span className="truncate">{child.name}</span><span className="font-mono text-xs text-ink/55">{child.file_count ?? "—"}</span></button>)}</div></div> : null}
               {view === "grid" ? <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-[repeat(auto-fill,minmax(190px,1fr))] sm:gap-4 sm:p-4">
                 {data.items.map((item) => <ArchiveGridCard key={item.id} item={item} selected={item.id === selectedId} onClick={() => selectItem(item)} />)}
@@ -217,7 +217,7 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
             </>}
           </div>
           <footer className="flex min-h-10 shrink-0 items-center justify-between gap-3 border-t border-rule-grey/45 bg-white px-4 text-xs text-ink/70 sm:px-5">
-            <span className="truncate">{sources.find((source) => source.id === sourceId)?.location ?? "Configured archive source"}{data?.schema_version ? ` · DigUp index v${data.schema_version} status` : " · Filesystem listing"}</span>
+            <span className="truncate">{sources.find((source) => source.id === effectiveSourceId)?.location ?? "Configured archive source"}{data?.schema_version ? ` · DigUp index v${data.schema_version} status` : " · Filesystem listing"}</span>
             <div className="flex shrink-0 items-center gap-2"><span className="font-mono tabular-nums">{data?.total ?? 0} items</span><Button type="button" variant="ghost" size="icon" aria-label="Previous page" disabled={offset === 0} onClick={() => { setOffset(Math.max(0, offset - 50)); setSelectedId(null); }}><ChevronLeft className="size-4" /></Button><span>{maxPages ? Math.floor(offset / 50) + 1 : 0} / {maxPages}</span><Button type="button" variant="ghost" size="icon" aria-label="Next page" disabled={!data || offset + data.limit >= data.total} onClick={() => { setOffset(offset + 50); setSelectedId(null); }}><ChevronRight className="size-4" /></Button></div>
           </footer>
         </section>
