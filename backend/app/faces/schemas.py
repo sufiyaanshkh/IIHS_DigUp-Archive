@@ -95,3 +95,7 @@ class PersonUpdateRequest(StrictFaceModel):
 
 class PersonDeleteRequest(StrictFaceModel):
     confirmation: str = Field(min_length=1, max_length=256)
+
+
+class NoticeUpdateRequest(StrictFaceModel):
+    text: str = Field(max_length=5000)

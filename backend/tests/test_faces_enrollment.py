@@ -124,6 +124,23 @@ class FaceEnrollmentTests(unittest.TestCase):
         self.assertTrue(all("name_collision_requires_employee_id" in person["issues"]
                             for person in job["people"]))
         self.assertEqual([person["photos"][0]["status"] for person in job["people"]], ["ok", "ok"])
+        with self.assertRaisesRegex(EnrollmentError, "Resolve repeated names"):
+            service.apply_enrollment(
+                job_id=job["id"],
+                actor_user_id="admin",
+                request_id="collision-rejected",
+                edits=[],
+            )
+        result = service.apply_enrollment(
+            job_id=job["id"],
+            actor_user_id="admin",
+            request_id="collision-resolved",
+            edits=[
+                {"folder": "staff-one", "employee_id": "EMP-1"},
+                {"folder": "staff-two", "employee_id": "EMP-2"},
+            ],
+        )
+        self.assertEqual(result["people_created"], 2)
 
     def test_preview_blocks_indexed_source_and_offers_existing_exclusion_reference(self) -> None:
         indexed_root = self.root / "indexed"
@@ -218,6 +235,26 @@ class FaceEnrollmentTests(unittest.TestCase):
         )
         self.assertTrue(service.get_crop(photo["crop_id"]).startswith(b"\xff\xd8"))
         self.assertNotEqual(row["crop"][:5], b"\xff\xd8")
+        notice = service.set_notice(
+            text="Synthetic notice",
+            actor_user_id="admin",
+            request_id="notice-request",
+        )
+        self.assertEqual(notice, "Synthetic notice")
+        person_id = service.list_people()[0]["id"]
+        updated = service.update_person(
+            person_id=person_id,
+            actor_user_id="admin",
+            request_id="opt-out-request",
+            changes={"consent_state": "opted_out"},
+        )
+        self.assertEqual(updated["status"], "opted_out")
+        self.assertEqual(updated["reference_count"], 0)
+        with connect(service.config) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM enrollment_images").fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM face_audit WHERE action='people.notice.updated'"
+            ).fetchone()[0], 1)
 
     def test_preview_route_requires_csrf_and_never_returns_absolute_paths(self) -> None:
         enrollment = self.root / "enrollment"

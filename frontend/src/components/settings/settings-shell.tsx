@@ -6,10 +6,13 @@ import { ArrowLeft, ChevronRight, HardDrive, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { settingsApi } from "@/lib/settings-api";
 import { SessionActions } from "@/components/auth/session-actions";
+import { authApi } from "@/lib/auth-api";
+import { facesApi } from "@/lib/faces-api";
+import { PeoplePanel } from "@/components/settings/people-panel";
 import type { BrowseResult, CodeSettings, ConfiguredFolder, FolderSettings, SettingsData, StorageInfo, StorageVolume } from "@/lib/settings-types";
 
-type Tab = "general" | "folders" | "code" | "storage";
-const tabs: Array<{ id: Tab; label: string }> = [
+type Tab = "general" | "folders" | "people" | "code" | "storage";
+const tabs: Array<{ id: Exclude<Tab, "people">; label: string }> = [
   { id: "general", label: "General" },
   { id: "folders", label: "Folders" },
   { id: "code", label: "Code" },
@@ -35,7 +38,13 @@ export function SettingsShell() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [picker, setPicker] = useState<{ section: "folders" | "code"; action: "root" | "exclude"; rootId?: string } | null>(null);
+  const [picker, setPicker] = useState<{ section: "folders" | "code"; action: "root" | "exclude" | "enroll"; rootId?: string } | null>(null);
+  const [peopleEnabled, setPeopleEnabled] = useState(false);
+  const [enrollmentSelection, setEnrollmentSelection] = useState<{ rootId: string; relativePath: string } | null>(null);
+  const visibleTabs: Array<{ id: Tab; label: string }> = peopleEnabled
+    ? [...tabs.slice(0, 2), { id: "people", label: "People" }, ...tabs.slice(2)]
+    : tabs;
+  const selectionHandled = useCallback(() => setEnrollmentSelection(null), []);
 
   const loadSettings = useCallback(async () => {
     const [settings, code] = await Promise.all([settingsApi.all(), settingsApi.code()]);
@@ -77,6 +86,20 @@ export function SettingsShell() {
     return () => { active = false; };
   }, [loadSettings]);
 
+  useEffect(() => {
+    let active = true;
+    authApi.session()
+      .then(async (session) => {
+        if (!["SUPER_ADMIN", "ADMIN"].includes(session.role)) return;
+        const status = await facesApi.status();
+        if (active && status.enabled) setPeopleEnabled(true);
+      })
+      .catch(() => {
+        if (active) setPeopleEnabled(false);
+      });
+    return () => { active = false; };
+  }, []);
+
   async function change(operation: () => Promise<unknown>, message = "Saved. The next indexing run will use this configuration.") {
     setBusy(true);
     setError(null);
@@ -101,6 +124,11 @@ export function SettingsShell() {
       ? () => settingsApi.addRoot(current.section, directoryRef)
       : () => settingsApi.addExclusion(current.section, directoryRef);
     await change(operation);
+  }
+
+  function selectEnrollmentRoot(rootId: string, relativePath: string) {
+    setPicker(null);
+    setEnrollmentSelection({ rootId, relativePath });
   }
 
   async function selectNativeRoots() {
@@ -141,7 +169,7 @@ export function SettingsShell() {
 
         <div className="border-b border-rule-grey/40 px-4 sm:px-8">
           <div className="flex gap-1 overflow-x-auto" role="tablist" aria-label="Settings sections">
-            {tabs.map((item) => (
+            {visibleTabs.map((item) => (
               <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} onClick={() => setTab(item.id)}
                 className={`min-h-12 shrink-0 border-b-2 px-4 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-brick ${tab === item.id ? "border-brick font-semibold text-brick" : "border-transparent text-ink/60 hover:text-ink"}`}>
                 {item.label}
@@ -158,6 +186,11 @@ export function SettingsShell() {
               settings={data.folders} volumes={volumes} busy={busy} onChange={change} onBrowseRoot={() => void selectNativeRoots()}
               onBrowseExclusion={(rootId) => setPicker({ section: "folders", action: "exclude", rootId })}
             />}
+            {tab === "people" && peopleEnabled && <PeoplePanel
+              onBrowseRoot={() => setPicker({ section: "folders", action: "enroll" })}
+              selection={enrollmentSelection}
+              onSelectionHandled={selectionHandled}
+            />}
             {tab === "code" && <CodePanel settings={data.code} busy={busy} onChange={change}
               onBrowseRoot={() => setPicker({ section: "code", action: "root" })}
               onBrowseExclusion={(rootId) => setPicker({ section: "code", action: "exclude", rootId })}
@@ -166,7 +199,12 @@ export function SettingsShell() {
           </div>
         )}
       </section>
-      {picker && <DirectoryPicker picker={picker} onClose={() => setPicker(null)} onSelect={selectDirectory} />}
+      {picker && <DirectoryPicker
+        picker={picker}
+        onClose={() => setPicker(null)}
+        onSelect={selectDirectory}
+        onSelectEnrollment={selectEnrollmentRoot}
+      />}
     </main>
   );
 }
@@ -333,9 +371,11 @@ function InfoRow({ label, value }: { label: string; value: string }) {
   return <div className="flex flex-wrap justify-between gap-2 border-b border-rule-grey/20 py-2 last:border-b-0 last:pb-0"><span className="text-xs text-ink/55">{label}</span><span className="text-right text-xs font-medium text-ink">{value}</span></div>;
 }
 
-function DirectoryPicker({ picker, onClose, onSelect }: {
-  picker: { section: "folders" | "code"; action: "root" | "exclude"; rootId?: string };
-  onClose: () => void; onSelect: (directoryRef: string) => void;
+function DirectoryPicker({ picker, onClose, onSelect, onSelectEnrollment }: {
+  picker: { section: "folders" | "code"; action: "root" | "exclude" | "enroll"; rootId?: string };
+  onClose: () => void;
+  onSelect: (directoryRef: string) => void;
+  onSelectEnrollment: (rootId: string, relativePath: string) => void;
 }) {
   const [volumes, setVolumes] = useState<StorageVolume[]>([]);
   const [volumeRef, setVolumeRef] = useState("");
@@ -381,7 +421,9 @@ function DirectoryPicker({ picker, onClose, onSelect }: {
     finally { setLoading(false); }
   }
 
-  const title = picker.action === "root" ? picker.section === "code" ? "Add a code folder" : "Add an indexing folder" : "Exclude a folder";
+  const title = picker.action === "enroll" ? "Choose an enrollment folder"
+    : picker.action === "root" ? picker.section === "code" ? "Add a code folder" : "Add an indexing folder"
+      : "Exclude a folder";
   return <div className="fixed inset-0 z-50 grid place-items-center bg-ink/35 p-3" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section role="dialog" aria-modal="true" aria-labelledby="folder-picker-title" className="flex max-h-[min(760px,92dvh)] w-full max-w-[560px] flex-col overflow-hidden rounded-xl border border-rule-grey/60 bg-white shadow-[0_20px_60px_rgba(34,34,34,.24)]">
       <header className="flex items-start justify-between gap-3 border-b border-rule-grey/35 px-5 py-4">
@@ -411,7 +453,14 @@ function DirectoryPicker({ picker, onClose, onSelect }: {
       </div>
       <footer className="flex flex-wrap justify-between gap-2 border-t border-rule-grey/35 px-5 py-4">
         <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-        <Button type="button" disabled={!browse || loading || Boolean(error)} onClick={() => browse && onSelect(browse.current.ref)}>{picker.action === "root" ? "Add this folder" : "Exclude this folder"}</Button>
+        <Button type="button" disabled={!browse || loading || Boolean(error) || (picker.action === "enroll" && !volumeRef)}
+          onClick={() => {
+            if (!browse) return;
+            if (picker.action === "enroll") onSelectEnrollment(volumeRef, browse.current.relative_path);
+            else onSelect(browse.current.ref);
+          }}>
+          {picker.action === "enroll" ? "Use this folder" : picker.action === "root" ? "Add this folder" : "Exclude this folder"}
+        </Button>
       </footer>
     </section>
   </div>;

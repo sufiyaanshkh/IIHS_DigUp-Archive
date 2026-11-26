@@ -381,6 +381,7 @@ class FaceService:
             raise EnrollmentError("Apply edits contain a duplicate or unknown folder")
         skipped = {folder for folder, edit in edit_by_folder.items() if edit.get("skip")}
         targets = self._resolve_merge_targets(prepared.people, edit_by_folder, skipped)
+        self._validate_name_collisions(prepared.people, edit_by_folder, skipped, targets)
         crypto = FaceCrypto(self.config.encryption_key)
         now = _utc_now()
         created_people: set[str] = set()
@@ -621,6 +622,35 @@ class FaceService:
         return result
 
     @staticmethod
+    def _validate_name_collisions(
+        people: list[dict],
+        edits: dict[str, dict],
+        skipped: set[str],
+        targets: dict[str, str],
+    ) -> None:
+        groups: dict[str, list[tuple[str, str | None]]] = {}
+        for person in people:
+            folder = person["folder"]
+            if folder in skipped or person["skipped"]:
+                continue
+            edit = edits.get(folder, {})
+            name = normalize_name(edit.get("rename_to") or person["display_name"])
+            employee_id = edit.get("employee_id", person["employee_id"])
+            groups.setdefault(name.casefold(), []).append(
+                (targets[folder], employee_id.strip() if employee_id else None)
+            )
+        for group in groups.values():
+            if len(group) < 2 or len({target for target, _ in group}) == 1:
+                continue
+            employee_ids = [employee_id.casefold() if employee_id else None
+                            for _, employee_id in group]
+            if any(employee_id is None for employee_id in employee_ids) \
+                    or len(set(employee_ids)) != len(employee_ids):
+                raise EnrollmentError(
+                    "Resolve repeated names with a unique employee ID, rename, merge, or skip"
+                )
+
+    @staticmethod
     def _source_key(root_identity: str, folder: str) -> str:
         return hashlib.sha256(f"{root_identity}/{folder}".encode("utf-8")).hexdigest()
 
@@ -637,6 +667,41 @@ class FaceService:
                 "GROUP BY people.id ORDER BY people.display_name COLLATE NOCASE"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_notice(self) -> str:
+        with connect(self.config) as connection:
+            row = connection.execute(
+                "SELECT value FROM pipeline_meta WHERE key='employee_notice'"
+            ).fetchone()
+        return row["value"] if row is not None else ""
+
+    def set_notice(
+        self,
+        *,
+        text: str,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> str:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('employee_notice',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (text.strip(), _utc_now()),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="people.notice.updated",
+                    request_id=request_id,
+                    details={"length": len(text.strip())},
+                )
+                connection.commit()
+            except sqlite3.Error:
+                connection.rollback()
+                raise
+        return text.strip()
 
     def update_person(
         self,

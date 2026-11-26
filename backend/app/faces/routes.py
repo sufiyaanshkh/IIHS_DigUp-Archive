@@ -12,6 +12,7 @@ from app.faces.enrollment import EnrollmentError
 from app.faces.schemas import (
     EnrollmentApplyRequest,
     EnrollmentPreviewRequest,
+    NoticeUpdateRequest,
     PersonDeleteRequest,
     PersonUpdateRequest,
 )
@@ -168,6 +169,29 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "people.list.viewed")
         return {"people": service.list_people()}
 
+    @router.get("/notice")
+    def read_notice(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+    ) -> dict:
+        record_read(request, actor, "people.notice.viewed")
+        return {"text": service.get_notice()}
+
+    @router.put("/notice")
+    def update_notice(
+        body: NoticeUpdateRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        return {
+            "text": service.set_notice(
+                text=body.text,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        }
+
     @router.patch("/people/{person_id}")
     def update_person(
         person_id: str,
@@ -176,7 +200,10 @@ def create_router(service: FaceService) -> APIRouter:
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
         _csrf: None = Depends(require_csrf),
     ) -> dict:
-        changes = body.model_dump(exclude_unset=True, exclude_none=True)
+        changes = body.model_dump(exclude_unset=True)
+        for field in ("display_name", "status", "consent_state"):
+            if changes.get(field) is None:
+                changes.pop(field)
         if changes.get("consent_at") is not None:
             changes["consent_at"] = changes["consent_at"].isoformat()
         try:

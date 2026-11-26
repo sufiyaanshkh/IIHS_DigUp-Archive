@@ -1,0 +1,77 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { loadSource } from "./source-loader.mjs";
+
+const { facesApi, FaceApiError, canApplyEnrollment, buildEnrollmentEdits } = loadSource(
+  "src/lib/faces-api.ts",
+  { "@/lib/auth-api": { authApi: { csrfHeaders: async () => ({ "X-CSRF-Token": "token" }) } } },
+);
+
+test("enrollment API sends same-origin, no-store, CSRF-protected requests", async () => {
+  const originalFetch = global.fetch;
+  let captured;
+  global.fetch = async (url, init) => {
+    captured = { url, init };
+    return { ok: true, status: 202, json: async () => ({ id: "job", state: "queued" }) };
+  };
+  try {
+    const response = await facesApi.preview("opaque-volume-ref", "Staff/Priya");
+    assert.equal(response.id, "job");
+    assert.equal(captured.url, "/api/faces/enrollment/preview");
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.credentials, "same-origin");
+    assert.equal(captured.init.cache, "no-store");
+    assert.equal(captured.init.headers["X-CSRF-Token"], "token");
+    assert.deepEqual(JSON.parse(captured.init.body), {
+      root_id: "opaque-volume-ref",
+      relative_path: "Staff/Priya",
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("structured source-exclusion conflicts retain the one-click action reference", async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async () => ({
+    ok: false,
+    status: 409,
+    json: async () => ({
+      detail: {
+        detail: "Enrollment folder is inside an indexed source.",
+        requires_exclusion: true,
+        directory_ref: "opaque-directory-ref",
+        action: "add_exclusion",
+      },
+    }),
+  });
+  try {
+    await assert.rejects(facesApi.preview("opaque-volume-ref", "Staff"), (error) => {
+      assert.ok(error instanceof FaceApiError);
+      assert.equal(error.status, 409);
+      assert.equal(error.details.directory_ref, "opaque-directory-ref");
+      assert.equal(error.details.requires_exclusion, true);
+      return true;
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("review state allows Apply only after a completed preview with a selected person", () => {
+  const job = {
+    id: "job",
+    state: "ready",
+    progress: { done: 1, total: 1 },
+    error: null,
+    relative_path: "Staff",
+    people: [{ id: "person", folder: "Priya", skipped: false }],
+    apply_result: null,
+  };
+  assert.equal(canApplyEnrollment(job), true);
+  assert.equal(canApplyEnrollment({ ...job, state: "running" }), false);
+  assert.equal(canApplyEnrollment({ ...job, people: [{ ...job.people[0], skipped: true }] }), false);
+  assert.deepEqual(buildEnrollmentEdits(job.people, {
+    Priya: { folder: "Priya", skip: true, exclude_photos: ["Priya/blur.png"] },
+  }), [{ folder: "Priya", skip: true, exclude_photos: ["Priya/blur.png"] }]);
+});
