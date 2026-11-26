@@ -120,12 +120,16 @@ class FaceFoundationTests(unittest.TestCase):
         with TestClient(application, base_url="http://testserver") as client:
             response = client.get("/api/faces/status")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.json()), {"enabled", "model_id", "counts", "worker_state"})
+        self.assertEqual(
+            set(response.json()), {"enabled", "model_id", "counts", "worker_state", "scan"}
+        )
         self.assertTrue(response.json()["enabled"])
         self.assertEqual(response.json()["counts"], {
-            "people": 0, "enrollment_images": 0, "media_files": 0, "detections": 0, "pending_review": 0,
+            "people": 0, "enrollment_images": 0, "media_files": 0,
+            "media_files_by_status": {}, "detections": 0, "pending_review": 0,
         })
         self.assertEqual(response.json()["worker_state"], "idle")
+        self.assertEqual(response.json()["scan"]["state"], "idle")
         application.dependency_overrides[current_session] = lambda: AuthenticatedSession(
             "employee", "session", "EMPLOYEE", "", "", "", False
         )

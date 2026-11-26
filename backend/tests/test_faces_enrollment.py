@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from fastapi.testclient import TestClient
@@ -291,3 +291,41 @@ class FaceEnrollmentTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 202)
             self.assertNotIn(str(self.root), response.text)
+
+    def test_media_scan_routes_require_csrf_and_keep_status_role_gated(self) -> None:
+        engine, settings_service = self._settings(source_roots=(self.root,))
+        face_dir = self.root / "scan-route-face-data"
+        settings = Settings(None, None, None, None, 43200, True, "https://testserver")
+        with patch.dict(os.environ, {
+            "IIHS_FACES_ENABLED": "true",
+            "IIHS_FACES_KEY": base64.b64encode(b"s" * 32).decode(),
+            "IIHS_FACES_DIR": str(face_dir),
+        }):
+            application = create_app(
+                settings,
+                str(self.root / "scan-route-auth.sqlite"),
+                engine_settings=engine,
+                settings_service=settings_service,
+                face_adapter=FakeAdapter((_FACE,), (1.0, 0.0, 0.0)),
+            )
+        service = application.state.faces
+        service.start_scan = AsyncMock(return_value={
+            "state": "queued", "done": 0, "total": 0, "detections": 0, "errors": 0,
+        })
+        actor = AuthenticatedSession("admin", "session", "ADMIN", "", "", "csrf-test", False)
+        application.dependency_overrides[active_session] = lambda: actor
+        headers = {"origin": "https://testserver", "x-csrf-token": "csrf-test"}
+        with TestClient(application, base_url="https://testserver") as client:
+            no_csrf = client.post("/api/faces/scan", json={"rescan_all": True})
+            accepted = client.post("/api/faces/scan", headers=headers, json={"rescan_all": True})
+            invalid = client.post(
+                "/api/faces/scan",
+                headers=headers,
+                json={"person_id": "person-1", "rescan_all": True},
+            )
+            status = client.get("/api/faces/scan")
+        self.assertEqual(no_csrf.status_code, 403)
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(status.status_code, 200)
+        service.start_scan.assert_awaited_once_with(person_id=None, rescan_all=True)

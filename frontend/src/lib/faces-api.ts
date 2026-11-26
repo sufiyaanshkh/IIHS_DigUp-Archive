@@ -10,10 +10,24 @@ export type FaceStatus = {
     people: number;
     enrollment_images: number;
     media_files: number;
+    media_files_by_status: Record<string, number>;
     detections: number;
     pending_review: number;
   };
   worker_state: string;
+  scan: FaceScanStatus;
+};
+
+export type FaceScanStatus = {
+  state: string;
+  done: number;
+  total: number;
+  detections: number;
+  errors: number;
+  message: string | null;
+  person_id?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
 };
 
 export type EnrollmentPhoto = {
@@ -172,5 +186,14 @@ export const facesApi = {
   saveNotice: (text: string) => request<{ text: string }>(
     "/api/faces/notice",
     json("PUT", { text }),
+  ),
+  scan: (options: { person_id?: string; rescan_all?: boolean } = {}) => request<FaceScanStatus>(
+    "/api/faces/scan",
+    json("POST", options),
+  ),
+  scanStatus: () => request<FaceScanStatus>("/api/faces/scan"),
+  stopScan: () => request<FaceScanStatus>(
+    "/api/faces/scan/stop",
+    json("POST", {}),
   ),
 };

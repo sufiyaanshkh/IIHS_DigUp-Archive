@@ -58,6 +58,40 @@ test("structured source-exclusion conflicts retain the one-click action referenc
   }
 });
 
+test("media scan controls use authenticated same-origin no-store requests", async () => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url, init });
+    return {
+      ok: true,
+      status: 202,
+      json: async () => ({ state: "queued", done: 0, total: 4, detections: 0, errors: 0 }),
+    };
+  };
+  try {
+    await facesApi.scan({ person_id: "person-1" });
+    await facesApi.scan({ rescan_all: true });
+    await facesApi.stopScan();
+    await facesApi.scanStatus();
+    assert.deepEqual(captured.map(({ url }) => url), [
+      "/api/faces/scan", "/api/faces/scan", "/api/faces/scan/stop", "/api/faces/scan",
+    ]);
+    assert.deepEqual(JSON.parse(captured[0].init.body), { person_id: "person-1" });
+    assert.deepEqual(JSON.parse(captured[1].init.body), { rescan_all: true });
+    assert.equal(captured[2].init.method, "POST");
+    assert.equal(captured[3].init.method, undefined);
+    for (const { init } of captured) {
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+    }
+    assert.equal(captured[0].init.headers["X-CSRF-Token"], "token");
+    assert.equal(captured[2].init.headers["X-CSRF-Token"], "token");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("review state allows Apply only after a completed preview with a selected person", () => {
   const job = {
     id: "job",

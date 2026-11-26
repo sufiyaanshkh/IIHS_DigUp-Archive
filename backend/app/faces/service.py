@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
 import struct
+import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,7 +30,17 @@ from app.faces.enrollment import (
     prepare_enrollment,
 )
 from app.faces.models import load_manifest
+from app.faces.scanner import (
+    ScanAlreadyClaimed,
+    _claim_scan,
+    _read_control,
+    _scan_state,
+    _write_scan_state,
+)
 from app.settings.browser import DirectoryUnavailable
+
+
+log = logging.getLogger(__name__)
 
 
 class EnrollmentConflict(RuntimeError):
@@ -37,6 +51,14 @@ class EnrollmentConflict(RuntimeError):
 
 
 class EnrollmentUnavailable(RuntimeError):
+    pass
+
+
+class ScanConflict(RuntimeError):
+    pass
+
+
+class ScanUnavailable(RuntimeError):
     pass
 
 
@@ -71,19 +93,32 @@ def _inside(path: Path, root: Path) -> bool:
 
 
 class FaceService:
-    def __init__(self, config: FacesConfig, *, settings_service=None, adapter=None):
+    def __init__(
+        self,
+        config: FacesConfig,
+        *,
+        settings_service=None,
+        adapter=None,
+        index_job=None,
+    ):
         self.config = config
         self.settings_service = settings_service
         self._adapter = adapter
+        self.index_job = index_job
         self._adapter_lock = asyncio.Lock()
         self._job_lock = asyncio.Lock()
         self._jobs: dict[str, _EnrollmentJob] = {}
+        self._scan_process: subprocess.Popen | None = None
+        self._scan_monitor_task: asyncio.Task | None = None
+        self._scan_stop_requested = False
+        self._scan_control_path = config.data_dir / "scan-control.json"
         self.worker_state = "idle"
         self.model_id = load_manifest()["model_id"]
         self.database_path = None
 
     def initialize(self) -> None:
         self.database_path = initialize(self.config)
+        self.worker_state = _scan_state(self.config).get("state", "idle")
 
     async def close(self) -> None:
         jobs = [job for job in self._jobs.values() if job.state in {"queued", "running"}]
@@ -92,17 +127,293 @@ class FaceService:
         tasks = [job.task for job in jobs if job.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=False)
+        if self._scan_process is not None:
+            await self.stop_scan(stop_external=False)
         self.worker_state = "idle"
 
     def status(self) -> dict:
         if self.database_path is None:
             raise RuntimeError("Face service has not been initialized")
+        scan = self._scan_state()
         return {
             "enabled": True,
             "model_id": self.model_id,
             "counts": status_counts(self.config),
-            "worker_state": self.worker_state,
+            "worker_state": scan.get("state", self.worker_state),
+            "scan": scan,
         }
+
+    def _scan_state(self) -> dict:
+        return _scan_state(self.config)
+
+    def scan_status(self) -> dict:
+        if self.database_path is None:
+            raise RuntimeError("Face service has not been initialized")
+        return self._scan_state()
+
+    async def resume_interrupted_scan(self) -> dict | None:
+        state = self._scan_state()
+        if state.get("state") not in {"queued", "scanning"}:
+            return None
+        worker_pid = state.get("worker_pid")
+        parent_pid = state.get("parent_pid")
+        if self._pid_is_alive(worker_pid) or (
+            worker_pid is None and self._pid_is_alive(parent_pid)
+        ):
+            return None
+        try:
+            return await self.start_scan(
+                person_id=state.get("person_id"),
+                rescan_all=bool(state.get("rescan_all")),
+            )
+        except ScanConflict as exc:
+            log.info("Interrupted face scan was not resumed (%s)", str(exc))
+            return None
+        except ScanUnavailable as exc:
+            current = self._scan_state()
+            if current.get("state") in {"queued", "scanning", "paused"}:
+                current.update({
+                    "state": "paused",
+                    "message": str(exc),
+                    "finished_at": _utc_now(),
+                })
+                _write_scan_state(self.config, current)
+            log.warning("Interrupted face scan could not resume (%s)", str(exc))
+            return self._scan_state()
+
+    async def start_scan(
+        self,
+        *,
+        person_id: str | None = None,
+        rescan_all: bool = False,
+    ) -> dict:
+        if self.database_path is None:
+            raise RuntimeError("Face service has not been initialized")
+        if self.settings_service is None:
+            raise ScanUnavailable("Configured sources cannot be verified")
+        async with self._job_lock:
+            if self._scan_process is not None:
+                if self._scan_process.poll() is None:
+                    raise ScanConflict("A media scan is already running")
+                if (self._scan_monitor_task is not None
+                        and not self._scan_monitor_task.done()):
+                    await self._scan_monitor_task
+            if self.index_job is not None:
+                owner_state = self.index_job.snapshot().get("state")
+                if owner_state not in {None, "idle", "completed", "failed", "stopped"}:
+                    raise ScanConflict("The DigUp index owner is busy; media scanning is paused")
+            if any(job.state in {"queued", "running"} for job in self._jobs.values()):
+                raise ScanConflict("An enrollment preview is running")
+            engine = self.settings_service.engine_settings()
+            if not engine.roots:
+                raise ScanUnavailable("No configured source roots are available")
+            if person_id is not None:
+                with connect(self.config) as connection:
+                    person = connection.execute(
+                        "SELECT id FROM people WHERE id=? AND status='active' "
+                        "AND consent_state IN ('consented','lawful_basis')",
+                        (person_id,),
+                    ).fetchone()
+                if person is None:
+                    raise KeyError("Person was not found or is not eligible for media scanning")
+            previous_state = self._scan_state()
+            expected_job_id = None
+            if previous_state.get("state") in {"queued", "scanning", "paused"}:
+                worker_pid = previous_state.get("worker_pid")
+                parent_pid = previous_state.get("parent_pid")
+                if self._pid_is_alive(worker_pid) or (
+                    worker_pid is None and self._pid_is_alive(parent_pid)
+                ):
+                    raise ScanConflict("A media scan is already running")
+                expected_job_id = previous_state.get("job_id")
+            self.config.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._scan_stop_requested = False
+            job_id = uuid.uuid4().hex
+            state = {
+                "state": "queued", "done": 0, "total": 0, "detections": 0,
+                "errors": 0, "message": None, "person_id": person_id,
+                "rescan_all": rescan_all, "started_at": _utc_now(), "finished_at": None,
+                "job_id": job_id, "parent_pid": os.getpid(), "worker_pid": None,
+            }
+            try:
+                _claim_scan(self.config, state, expected_job_id=expected_job_id)
+            except ScanAlreadyClaimed as exc:
+                raise ScanConflict(str(exc)) from exc
+            try:
+                self._write_scan_control({"stop": False, "pause": False})
+            except ScanUnavailable:
+                state.update({
+                    "state": "failed",
+                    "message": "Media scan control could not be initialized",
+                    "errors": 1,
+                    "finished_at": _utc_now(),
+                })
+                _write_scan_state(self.config, state)
+                raise
+            backend_root = Path(__file__).resolve().parents[2]
+            args = [
+                sys.executable, "-m", "app.faces.worker",
+                "--index-dir", str(engine.index_dir),
+                "--control-file", str(self._scan_control_path),
+                "--parent-pid", str(os.getpid()),
+            ]
+            for root in engine.roots:
+                args.extend(("--root", str(root)))
+            for exclusion in engine.excluded_folders:
+                args.extend(("--exclude", str(exclusion)))
+            for extension in engine.excluded_extensions:
+                args.extend(("--exclude-ext", extension))
+            if person_id is not None:
+                args.extend(("--person-id", person_id))
+            if rescan_all:
+                args.append("--rescan-all")
+            args.extend(("--job-id", job_id))
+            environment = {
+                key: os.environ[key]
+                for key in ("PATH", "HOME", "TMPDIR", "TEMP", "LANG", "LC_ALL", "LC_CTYPE")
+                if key in os.environ
+            }
+            environment.update({
+                "PYTHONPATH": str(backend_root),
+                "IIHS_FACES_DIR": str(self.config.data_dir),
+                "IIHS_FACES_KEY": base64.b64encode(self.config.encryption_key).decode("ascii"),
+                "IIHS_FACES_MAX_THREADS": str(self.config.max_threads),
+                "IIHS_FACES_NICE": str(self.config.worker_nice),
+                "IIHS_FACES_MIN_FACE_SIZE": str(self.config.min_face_size),
+                "IIHS_FACES_MIN_SHARPNESS": str(self.config.min_sharpness),
+                "IIHS_FACES_MIN_DETECTOR_SCORE": str(self.config.min_detector_score),
+                "IIHS_FACES_DETECTOR_FLOOR_SCORE": str(self.config.detector_floor_score),
+                "IIHS_FACES_PROFILE_POSE_RATIO": str(self.config.profile_pose_ratio),
+                "IIHS_FACES_SAME_PERSON_MIN_SIMILARITY": str(
+                    self.config.same_person_min_similarity
+                ),
+                "IIHS_FACES_DUPLICATE_WARNING_SIMILARITY": str(
+                    self.config.duplicate_warning_similarity
+                ),
+            })
+            try:
+                self._scan_process = subprocess.Popen(
+                    args,
+                    cwd=backend_root,
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            except OSError as exc:
+                state.update({
+                    "state": "failed",
+                    "message": "Media scan worker could not start",
+                    "errors": 1,
+                    "finished_at": _utc_now(),
+                })
+                _write_scan_state(self.config, state)
+                self._scan_process = None
+                raise ScanUnavailable("Media scan worker could not start") from exc
+            self._set_scan_worker_pid(job_id, self._scan_process.pid)
+            self._scan_monitor_task = asyncio.create_task(
+                self._monitor_scan(self._scan_process, job_id)
+            )
+            return self._scan_state()
+
+    @staticmethod
+    def _pid_is_alive(value) -> bool:
+        if not isinstance(value, int) or value <= 0:
+            return False
+        try:
+            os.kill(value, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def _set_scan_worker_pid(self, job_id: str, worker_pid: int) -> None:
+        state = self._scan_state()
+        if state.get("job_id") != job_id:
+            return
+        state["worker_pid"] = worker_pid
+        _write_scan_state(self.config, state)
+
+    def _write_scan_control(self, value: dict) -> None:
+        if self.config.data_dir.is_symlink() or self._scan_control_path.is_symlink():
+            raise ScanUnavailable("Media scan control path has an uncertain identity")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(self._scan_control_path, flags, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, separators=(",", ":"), sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise ScanUnavailable("Media scan control could not be updated") from exc
+
+    async def _monitor_scan(self, process: subprocess.Popen, job_id: str) -> None:
+        try:
+            while process.poll() is None:
+                owner_state = (
+                    self.index_job.snapshot().get("state")
+                    if self.index_job is not None else "idle"
+                )
+                busy = owner_state not in {None, "idle", "completed", "failed", "stopped"}
+                if (not self._scan_stop_requested
+                        and _read_control(self._scan_control_path).get("stop") is not True):
+                    self._write_scan_control({"stop": False, "pause": busy})
+                await asyncio.sleep(0.5)
+            return_code = await asyncio.to_thread(process.wait)
+            state = self._scan_state()
+            if (state.get("job_id") == job_id
+                    and state.get("state") in {"queued", "scanning", "paused"}):
+                state.update({
+                    "state": "failed",
+                    "message": "Media scan worker exited before completing",
+                    "errors": int(state.get("errors", 0)) + 1,
+                    "finished_at": _utc_now(),
+                })
+                _write_scan_state(self.config, state)
+            if return_code != 0:
+                log.warning("Face media worker exited with code %s", return_code)
+        except ScanUnavailable:
+            log.exception("Face media worker coordination failed")
+            if process.poll() is None:
+                process.terminate()
+                await asyncio.to_thread(process.wait)
+            state = self._scan_state()
+            if state.get("job_id") == job_id:
+                state.update({
+                    "state": "failed",
+                    "message": "Media scan coordination failed",
+                    "errors": int(state.get("errors", 0)) + 1,
+                    "finished_at": _utc_now(),
+                })
+                _write_scan_state(self.config, state)
+        finally:
+            if self._scan_process is process:
+                self._scan_process = None
+
+    async def stop_scan(self, *, stop_external: bool = True) -> dict:
+        process = self._scan_process
+        if process is None or process.poll() is not None:
+            state = self._scan_state()
+            if (stop_external
+                    and state.get("state") in {"queued", "scanning", "paused"}):
+                self._write_scan_control({"stop": True, "pause": False})
+            return self._scan_state()
+        self._scan_stop_requested = True
+        self._write_scan_control({"stop": True, "pause": False})
+        try:
+            await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=10)
+        except asyncio.TimeoutError:
+            process.terminate()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=3)
+            except asyncio.TimeoutError:
+                process.kill()
+                await asyncio.to_thread(process.wait)
+        if self._scan_monitor_task is not None and not self._scan_monitor_task.done():
+            await self._scan_monitor_task
+        return self._scan_state()
 
     async def start_enrollment(
         self,

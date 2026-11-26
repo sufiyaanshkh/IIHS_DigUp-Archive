@@ -99,3 +99,14 @@ class PersonDeleteRequest(StrictFaceModel):
 
 class NoticeUpdateRequest(StrictFaceModel):
     text: str = Field(max_length=5000)
+
+
+class MediaScanRequest(StrictFaceModel):
+    person_id: str | None = Field(default=None, min_length=1, max_length=64)
+    rescan_all: bool = False
+
+    @model_validator(mode="after")
+    def require_scan_target(self):
+        if self.person_id is not None and self.rescan_all:
+            raise ValueError("A person rescan and full rescan cannot be combined")
+        return self

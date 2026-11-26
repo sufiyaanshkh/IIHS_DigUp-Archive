@@ -12,6 +12,7 @@ from app.faces.enrollment import EnrollmentError
 from app.faces.schemas import (
     EnrollmentApplyRequest,
     EnrollmentPreviewRequest,
+    MediaScanRequest,
     NoticeUpdateRequest,
     PersonDeleteRequest,
     PersonUpdateRequest,
@@ -20,6 +21,8 @@ from app.faces.service import (
     EnrollmentConflict,
     EnrollmentUnavailable,
     FaceService,
+    ScanConflict,
+    ScanUnavailable,
 )
 from app.settings.browser import DirectoryUnavailable
 
@@ -61,6 +64,51 @@ def create_router(service: FaceService) -> APIRouter:
     ) -> dict:
         record_read(request, actor, "faces.status.viewed")
         return service.status()
+
+    @router.get("/scan")
+    def media_scan_status(
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> dict:
+        return service.scan_status()
+
+    @router.post("/scan", status_code=202)
+    async def start_media_scan(
+        body: MediaScanRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        record_read(
+            request,
+            actor,
+            "media_scan.requested",
+            details={"person_id": body.person_id, "rescan_all": body.rescan_all},
+        )
+        try:
+            return await service.start_scan(
+                person_id=body.person_id,
+                rescan_all=body.rescan_all,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ScanConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ScanUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @router.post("/scan/stop")
+    async def stop_media_scan(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        record_read(request, actor, "media_scan.stop_requested")
+        try:
+            return await service.stop_scan()
+        except ScanUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.post("/enrollment/preview", status_code=202)
     async def preview_enrollment(

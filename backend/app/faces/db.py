@@ -101,12 +101,16 @@ def connect(config: FacesConfig) -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
-def status_counts(config: FacesConfig) -> dict[str, int]:
+def status_counts(config: FacesConfig) -> dict[str, int | dict[str, int]]:
     with connect(config) as connection:
+        media_rows = connection.execute(
+            "SELECT status,COUNT(*) AS count FROM media_files GROUP BY status"
+        ).fetchall()
         return {
             "people": connection.execute("SELECT COUNT(*) FROM people").fetchone()[0],
             "enrollment_images": connection.execute("SELECT COUNT(*) FROM enrollment_images").fetchone()[0],
             "media_files": connection.execute("SELECT COUNT(*) FROM media_files").fetchone()[0],
+            "media_files_by_status": {row["status"]: row["count"] for row in media_rows},
             "detections": connection.execute("SELECT COUNT(*) FROM detections").fetchone()[0],
             "pending_review": connection.execute(
                 "SELECT COUNT(*) FROM detections WHERE status = 'review'"

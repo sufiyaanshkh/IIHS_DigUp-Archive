@@ -71,6 +71,7 @@ def create_app(
             FacesConfig.from_env(),
             settings_service=archive_settings,
             adapter=face_adapter,
+            index_job=archive_engine.index_job,
         )
 
     @asynccontextmanager
@@ -79,6 +80,7 @@ def create_app(
             migrate(db_path)
             if face_service is not None:
                 face_service.initialize()
+                await face_service.resume_interrupted_scan()
             yield
         finally:
             if face_service is not None:

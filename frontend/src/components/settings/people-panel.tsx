@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
-import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus } from "@/lib/faces-api";
+import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus, type FaceScanStatus } from "@/lib/faces-api";
 import { ArchiveApiError } from "@/lib/archive-api";
 import { settingsApi } from "@/lib/settings-api";
 
@@ -76,6 +76,7 @@ export function PeoplePanel({
   const [job, setJob] = useState<EnrollmentJob | null>(null);
   const [drafts, setDrafts] = useState<Record<string, EnrollmentEdit>>({});
   const [people, setPeople] = useState<FacePerson[]>([]);
+  const [scanStatus, setScanStatus] = useState<FaceScanStatus | null>(null);
   const [personDrafts, setPersonDrafts] = useState<Record<string, PersonDraft>>({});
   const [noticeText, setNoticeText] = useState("");
   const [selectedRoot, setSelectedRoot] = useState<FolderSelection | null>(null);
@@ -88,20 +89,24 @@ export function PeoplePanel({
   const [notice, setNotice] = useState<string | null>(null);
 
   const refreshPeople = useCallback(async () => {
-    const [nextPeople, configuredNotice] = await Promise.all([facesApi.people(), facesApi.notice()]);
+    const [nextPeople, configuredNotice, nextScanStatus] = await Promise.all([
+      facesApi.people(), facesApi.notice(), facesApi.scanStatus(),
+    ]);
     setPeople(nextPeople);
     setPersonDrafts(Object.fromEntries(nextPeople.map((person) => [person.id, personDraft(person)])));
     setNoticeText(configuredNotice.text);
+    setScanStatus(nextScanStatus);
   }, []);
 
   useEffect(() => {
     let active = true;
-    Promise.all([facesApi.people(), facesApi.notice()])
-      .then(([nextPeople, configuredNotice]) => {
+    Promise.all([facesApi.people(), facesApi.notice(), facesApi.scanStatus()])
+      .then(([nextPeople, configuredNotice, nextScanStatus]) => {
         if (!active) return;
         setPeople(nextPeople);
         setPersonDrafts(Object.fromEntries(nextPeople.map((person) => [person.id, personDraft(person)])));
         setNoticeText(configuredNotice.text);
+        setScanStatus(nextScanStatus);
       })
       .catch((reason: unknown) => {
         if (active) setError(reason instanceof Error ? reason.message : "People could not be loaded.");
@@ -164,6 +169,22 @@ export function PeoplePanel({
     void poll();
     return () => { active = false; window.clearInterval(timer); };
   }, [activeJobId, activeJobState]);
+
+  const scanState = scanStatus?.state;
+  useEffect(() => {
+    if (!["queued", "scanning", "paused"].includes(scanState ?? "")) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const updated = await facesApi.scanStatus();
+        if (active) setScanStatus(updated);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : "Media scan progress is unavailable.");
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [scanState]);
 
   function updateEnrollmentDraft(folder: string, change: Partial<EnrollmentEdit>) {
     setDrafts((current) => ({
@@ -233,6 +254,36 @@ export function PeoplePanel({
       setBusy(false);
     }
   }
+
+  async function startMediaScan(options: { person_id?: string; rescan_all?: boolean } = {}) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      setScanStatus(await facesApi.scan(options));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Media scanning could not start.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function stopMediaScan() {
+    setBusy(true);
+    setError(null);
+    try {
+      setScanStatus(await facesApi.stopScan());
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Media scanning could not stop.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const scanRunning = ["queued", "scanning", "paused"].includes(scanState ?? "");
+  const scanProgress = scanStatus?.total
+    ? Math.min(100, 100 * (scanStatus.done / scanStatus.total))
+    : 0;
 
   function updatePersonDraft(personId: string, change: Partial<PersonDraft>) {
     setPersonDrafts((current) => ({ ...current, [personId]: { ...current[personId], ...change } }));
@@ -450,6 +501,50 @@ export function PeoplePanel({
 
       <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
         <div className="border-b border-rule-grey/35 px-4 py-3 sm:px-5">
+          <h2 className="text-sm font-semibold text-ink">Media scan</h2>
+          <p className="mt-1 text-xs leading-5 text-ink/55">Scans only completed image and video files in the read-only DigUp index. The face worker pauses while the web indexing owner is active.</p>
+        </div>
+        <div className="space-y-3 px-4 py-4 sm:px-5">
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="small" disabled={busy || scanRunning}
+              onClick={() => void startMediaScan()}>
+              Scan newly indexed media
+            </Button>
+            <Button type="button" variant="outline" size="small" disabled={busy || scanRunning}
+              onClick={() => void startMediaScan({ rescan_all: true })}>
+              Rescan all media
+            </Button>
+            {scanRunning && <Button type="button" variant="outline" size="small" disabled={busy}
+              onClick={() => void stopMediaScan()}>
+              Stop scan
+            </Button>}
+          </div>
+          {scanStatus && <div aria-live="polite">
+            <p className="text-sm font-medium text-ink">
+              {scanStatus.state === "queued" ? "Media scan queued" :
+                scanStatus.state === "scanning" ? "Scanning indexed media" :
+                  scanStatus.state === "paused" ? "Media scan paused" :
+                    scanStatus.state === "completed" ? "Media scan complete" :
+                      scanStatus.state === "stopped" ? "Media scan stopped" :
+                        scanStatus.state === "failed" ? "Media scan failed" : "Media scan idle"}
+            </p>
+            {scanRunning && <div className="mt-2 h-2 overflow-hidden rounded-full bg-sand-light" role="progressbar"
+              aria-label="Media scan progress" aria-valuemin={0} aria-valuemax={scanStatus.total || 1}
+              aria-valuenow={scanStatus.done}>
+              <div className="h-full bg-brick transition-[width]" style={{
+                width: scanStatus.total ? `${scanProgress}%` : "10%",
+              }} />
+            </div>}
+            <p className="mt-1 text-xs text-ink/55">
+              {scanStatus.done} of {scanStatus.total} files · {scanStatus.detections} review matches · {scanStatus.errors} errors
+            </p>
+            {scanStatus.message && <p role="status" className="mt-1 text-xs text-amber-900">{scanStatus.message}</p>}
+          </div>}
+        </div>
+      </section>
+
+      <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
+        <div className="border-b border-rule-grey/35 px-4 py-3 sm:px-5">
           <h2 className="text-sm font-semibold text-ink">People and consent register</h2>
           <p className="mt-1 text-xs leading-5 text-ink/55">Only admins can view or edit this register. Opting out purges reference crops, embeddings and detections.</p>
         </div>
@@ -468,9 +563,14 @@ export function PeoplePanel({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-semibold text-ink">{person.display_name}</h3>
-                  <p className="mt-1 text-xs text-ink/55">{person.status} · {person.reference_count} reference photos · appearances not scanned</p>
+                  <p className="mt-1 text-xs text-ink/55">{person.status} · {person.reference_count} reference photos</p>
                 </div>
-                <Button type="button" variant="outline" size="small" disabled={busy} onClick={() => void savePerson(person)}>Save person</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" variant="outline" size="small" disabled={busy || scanRunning}
+                    onClick={() => void startMediaScan({ person_id: person.id })}>Rescan appearances</Button>
+                  <Button type="button" variant="outline" size="small" disabled={busy}
+                    onClick={() => void savePerson(person)}>Save person</Button>
+                </div>
               </div>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
                 <label className="text-xs font-medium text-ink/70">Name
