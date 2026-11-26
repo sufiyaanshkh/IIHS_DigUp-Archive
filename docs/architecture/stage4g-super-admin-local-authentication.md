@@ -82,9 +82,9 @@
 
 3. Enter your display name and email at the prompts. Enter and confirm a strong
    password at the hidden prompts; do not put it in chat, arguments, source,
-   environment variables, or logs. It must contain 12–128 characters, at least
-   eight distinct characters, and at least three categories among lowercase,
-   uppercase, numbers and symbols. The initial password is not forced to change.
+   environment variables, or logs. It must contain 8–128 characters, including
+   an ASCII letter, an ASCII number and a punctuation or symbol character. The
+   initial password is not forced to change.
 4. The command applies pending auth migrations and refuses reuse after bootstrap
    or if any Super Admin already exists. If migration reports a schema conflict,
    stop and investigate rather than forcing it. Restart the backend with the same

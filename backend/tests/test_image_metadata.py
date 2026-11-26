@@ -309,7 +309,7 @@ class MetadataRouteTests(unittest.TestCase):
             app.state.db_path = None
             data = _normalize({"GPS:GPSLatitude": "12.5", "GPS:GPSLatitudeRef": "N",
                                "GPS:GPSLongitude": "77.25", "GPS:GPSLongitudeRef": "E"}, "image")
-            with patch("app.auth.authorization.connect", side_effect=lambda _: connection()), \
+            with patch("app.auth.database.connect", side_effect=lambda _: connection()), \
                     patch("app.api.routes.archive.image_metadata", return_value=data) as extract, TestClient(app) as client:
                 self.assertEqual(client.get("/api/media/synthetic/image-metadata").status_code, 401)
                 client.cookies.set(SESSION_COOKIE, other_cookie)

@@ -8,7 +8,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth.authorization import AuthenticatedSession, require_csrf, require_roles
-from app.auth.database import connect
 from app.auth.local import create_local_user, hash_password, normalize_email, validate_name
 from app.auth.sessions import audit, utc_iso
 
@@ -60,10 +59,10 @@ def _check_actor(db: sqlite3.Connection, actor: AuthenticatedSession) -> None:
 
 @router.get("/users")
 def users(request: Request, actor: AuthenticatedSession = Depends(require_roles("SUPER_ADMIN", "ADMIN"))):
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         rows = db.execute(
-            "SELECT u.id,u.display_name,u.email,u.role,u.status, "
+            "SELECT u.id,u.display_name,u.email,u.role,u.status,u.status_change_reason, "
             "CASE WHEN c.user_id IS NULL THEN 'entra' ELSE 'local' END AS identity "
             "FROM users u LEFT JOIN local_credentials c ON c.user_id=u.id "
             "ORDER BY u.display_name COLLATE NOCASE,u.id"
@@ -85,7 +84,7 @@ def create_user(
         encoded = hash_password(body.temporary_password)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -116,13 +115,13 @@ def update_user(
 ):
     if not body.model_fields_set:
         raise HTTPException(status_code=422, detail="No changes supplied")
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         db.execute("BEGIN IMMEDIATE")
         try:
             _check_actor(db, actor)
             row = db.execute(
-                "SELECT u.id,u.display_name,u.email,u.role,u.status,c.user_id AS local_user_id "
+                "SELECT u.id,u.display_name,u.email,u.role,u.status,u.status_change_reason,c.user_id AS local_user_id "
                 "FROM users u LEFT JOIN local_credentials c ON c.user_id=u.id WHERE u.id=?", (user_id,),
             ).fetchone()
             if not row:
@@ -136,11 +135,12 @@ def update_user(
             name = validate_name(body.display_name) if body.display_name is not None else row["display_name"]
             email = normalize_email(body.email) if body.email is not None else row["email"]
             now = utc_iso()
+            reason = None if status != row["status"] else row["status_change_reason"]
             db.execute("UPDATE users SET display_name=?,email=?,role=?,status=?,updated_at=?,"
-                       "deactivated_at=?,deactivated_by=? WHERE id=?",
+                       "deactivated_at=?,deactivated_by=?,status_change_reason=? WHERE id=?",
                        (name, email, role, status, now,
                         now if status == "DEACTIVATED" else None,
-                        actor.user_id if status == "DEACTIVATED" else None, user_id))
+                        actor.user_id if status == "DEACTIVATED" else None, reason, user_id))
             if body.email is not None:
                 db.execute("UPDATE local_credentials SET email_normalized=? WHERE user_id=?", (email, user_id))
             if role != row["role"] or status != row["status"] or email != row["email"]:
@@ -168,7 +168,7 @@ def update_user(
 @router.get("/audit")
 def audit_log(request: Request, limit: int = Query(default=100, ge=1, le=200),
               _actor: AuthenticatedSession = Depends(require_roles("SUPER_ADMIN"))):
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         rows = db.execute(
             "SELECT id,actor_user_id,target_user_id,action,timestamp,before_value,after_value,reason,request_id,outcome "
@@ -189,7 +189,7 @@ def reset_password(
         encoded = hash_password(body.temporary_password)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -222,7 +222,7 @@ def reset_password(
 @router.get("/registration")
 def registration_configuration(request: Request,
                                _actor: AuthenticatedSession = Depends(require_roles("SUPER_ADMIN"))):
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         enabled = bool(db.execute("SELECT registration_enabled FROM auth_configuration WHERE id=1").fetchone()[0])
         allowed = request.app.state.settings.demo_registration_allowed
@@ -237,7 +237,7 @@ def set_registration(body: RegistrationSetting, request: Request,
                      _csrf: None = Depends(require_csrf)):
     if body.enabled and not request.app.state.settings.demo_registration_allowed:
         raise HTTPException(status_code=403, detail="Demo registration is not allowed by the deployment")
-    db = connect(request.app.state.db_path)
+    db = request.state.auth_db
     try:
         db.execute("BEGIN IMMEDIATE")
         try:

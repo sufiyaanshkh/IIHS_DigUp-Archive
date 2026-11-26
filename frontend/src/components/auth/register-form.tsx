@@ -23,7 +23,7 @@ export function RegisterForm() {
     setNotice("");
     try {
       await authApi.register(values.fullName, values.email, values.password);
-      setNotice("Account created. You can now sign in.");
+      setNotice("Account created. An administrator must approve it before you can sign in.");
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Account could not be created.");
     } finally {
@@ -35,8 +35,8 @@ export function RegisterForm() {
     {enabled ? <form className="auth-form" noValidate onSubmit={handleSubmit(submit)}>
       <AuthField label="Full name" autoComplete="name" placeholder="Your name" {...register("fullName")} error={errors.fullName?.message} />
       <AuthField label="Organisation email" type="email" autoComplete="email" placeholder="name@organisation.org" {...register("email")} error={errors.email?.message} />
-      <PasswordField label="Password" autoComplete="new-password" placeholder="At least 12 characters" {...register("password")} error={errors.password?.message} />
-      <div className="auth-strength" aria-live="polite"><div className="auth-strength-track" aria-label={`Password strength ${strength} of 4`}>{[1, 2, 3, 4].map((step) => <span key={step} className={strength >= step ? `strength-${strength}` : ""} />)}</div><span>{passwordValue ? ["Too short", "Fair", "Good", "Strong", "Very strong"][strength] : "Use at least 12 characters"}</span></div>
+      <PasswordField label="Password" autoComplete="new-password" placeholder="At least 8 characters" {...register("password")} error={errors.password?.message} />
+      <div className="auth-strength" aria-live="polite"><div className="auth-strength-track" aria-label={`${strength} of 4 password requirements met`}>{[1, 2, 3, 4].map((step) => <span key={step} className={strength >= step ? `strength-${strength}` : ""} />)}</div><span>8–128 characters, including a letter, number and special character.</span></div>
       <PasswordField label="Confirm password" autoComplete="new-password" placeholder="Re-enter your password" {...register("confirmPassword")} error={errors.confirmPassword?.message} />
       <div className="auth-check-row"><label className="auth-check"><input type="checkbox" {...register("terms")} /><span>I acknowledge the terms of use and privacy notice.</span></label>{errors.terms ? <span className="auth-field-error" role="alert">{errors.terms.message}</span> : null}</div>
       <AuthSubmit loading={loading}>Create account</AuthSubmit>

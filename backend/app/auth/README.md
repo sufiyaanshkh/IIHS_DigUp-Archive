@@ -35,6 +35,8 @@ Set these in the process environment or deployment secret manager:
 | `IIHS_AUTH_DB_PATH` | Optional persistent path for the separate auth SQLite database. Defaults to `../var/auth.sqlite` from project root. |
 | `IIHS_SESSION_MAX_AGE_SECONDS` | Optional lifetime from 1 through 43,200 seconds; defaults to 43,200 (12 hours). |
 | `IIHS_PUBLIC_ORIGIN` | Optional canonical HTTPS origin used for login redirects and logout Origin checks. |
+| `IIHS_ENV` | Set to `production` to require an HTTPS `IIHS_PUBLIC_ORIGIN` and secure session cookies at startup. |
+| `IIHS_TRUSTED_PROXIES` | Optional comma-separated proxy IPs/CIDRs. Forwarded client IPs are trusted only when the direct peer matches one of these networks. |
 | `IIHS_DEMO_REGISTRATION_ALLOWED` | Set to `1` to permit a Super Admin to enable local demo registration. Default is off. |
 
 Configure the Entra app registration for single-tenant OpenID Connect authorization-code
@@ -59,7 +61,8 @@ and status are not changed by sign-in.
   clears the cookie.
 - `/auth/local/login`, `/auth/local/register`, and `/auth/local/change-password` implement
   local sign-in and password management. Registration requires both the deployment flag
-  and the Super Admin setting; it creates only `EMPLOYEE` accounts.
+  and the Super Admin setting; it creates suspended `EMPLOYEE` accounts. An administrator
+  must review and activate each registration before it can sign in.
 - `/api/admin/*` provides role-protected account administration; audit-log and
   registration-configuration access require `SUPER_ADMIN`. Mutations require origin
   and CSRF checks. Administrators may manage only employees and archive operators.
@@ -110,8 +113,8 @@ cd /Users/macbookair/Desktop/iihs_Projects/digup-web/backend
 
 Enter the display name and email at the prompts, then enter and confirm the password
 using the hidden terminal prompts. Never put the password in arguments, environment
-variables, source files, or chat. The password needs 12–128 characters, at least eight
-distinct characters, and at least three of lowercase, uppercase, number, and symbol.
+variables, source files, or chat. The password needs 8–128 characters, including an ASCII
+letter, an ASCII number and a punctuation or symbol character.
 The initial bootstrap password does not require a change. Administrator-created or
 reset temporary passwords require a change before archive or management access.
 
@@ -123,8 +126,9 @@ the frontend and logs, and obtain a deployment/security review before exposure.
 
 ## Current limitations
 
-The local auth rate limit is a SQLite-backed per-client limit intended for a local
-demonstration, not distributed abuse protection. Registration does not verify email
+The local auth rate limit is a SQLite-backed per-client and normalized-account failure
+limit; configure trusted proxy networks when deployed behind Next.js or a reverse proxy.
+It is not distributed abuse protection. Registration does not verify email
 ownership, and password recovery email is not implemented. Entra live sign-in,
 centralised multi-user hosting and live Microsoft account disablement rechecks remain
 unverified. See `docs/architecture/stage4g-super-admin-local-authentication.md`.

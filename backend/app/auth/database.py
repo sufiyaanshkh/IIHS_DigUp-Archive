@@ -14,6 +14,9 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Iterator
+
+from fastapi import Request
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DB_PATH = PROJECT_ROOT / "var" / "auth.sqlite"
@@ -38,12 +41,13 @@ def connect(path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
     """Open the auth database with foreign keys enabled on this connection."""
     db_path = database_path(path)
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    connection = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
     try:
-        _chmod_database(db_path)
-    except OSError:
-        connection.close()
-        raise
+        descriptor = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)
+    connection = sqlite3.connect(db_path, timeout=10.0, isolation_level=None, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 10000")
@@ -86,6 +90,7 @@ def migrate(path: str | os.PathLike[str] | None = None) -> Path:
     files = _migration_files()
     connection = connect(db_path)
     try:
+        _chmod_database(db_path)
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -141,10 +146,24 @@ def migrate(path: str | os.PathLike[str] | None = None) -> Path:
                 if rebuild_users:
                     connection.execute("PRAGMA foreign_keys = ON")
 
-        _chmod_database(db_path)
         return db_path
     finally:
         connection.close()
+
+
+def get_db(request: Request) -> Iterator[sqlite3.Connection]:
+    """Yield the request's authentication connection for FastAPI dependency caching."""
+    existing = getattr(request.state, "auth_db", None)
+    if existing is not None:
+        yield existing
+        return
+    connection = connect(request.app.state.db_path)
+    request.state.auth_db = connection
+    try:
+        yield connection
+    finally:
+        connection.close()
+        request.scope.get("state", {}).pop("auth_db", None)
 
 
 def main() -> int:

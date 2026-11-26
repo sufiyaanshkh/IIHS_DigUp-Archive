@@ -7,6 +7,7 @@ export type AdminUser = {
   email: string;
   role: AdminRole;
   status: "ACTIVE" | "DEACTIVATED" | "SUSPENDED" | "LOCKED";
+  status_change_reason: string | null;
   identity: "entra" | "local";
 };
 export type AuditEvent = {

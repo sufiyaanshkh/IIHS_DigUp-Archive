@@ -1,3 +1,11 @@
+import type { QueryClient } from "@tanstack/react-query";
+
+let authQueryClient: QueryClient | undefined;
+
+export function registerAuthQueryClient(queryClient: QueryClient) {
+  authQueryClient = queryClient;
+}
+
 export type AuthSession = {
   id: string;
   display_name: string;
@@ -52,6 +60,12 @@ export const authApi = {
     return { ...await response.json() as Omit<AuthSession, "csrfToken">,
       csrfToken: response.headers.get("x-csrf-token") ?? "" };
   },
+  async refreshCsrfHeaders(): Promise<Record<string, string>> {
+    const session = await this.session();
+    authQueryClient?.setQueryData(["auth-session"], session);
+    if (!session.csrfToken) throw new AuthApiError(403, "The session did not provide a CSRF token.");
+    return { "X-CSRF-Token": session.csrfToken };
+  },
   async logout(csrfToken: string): Promise<void> {
     const response = await fetch("/auth/logout", {
       method: "POST",
@@ -59,10 +73,11 @@ export const authApi = {
       headers: { "X-CSRF-Token": csrfToken },
     });
     if (!response.ok) throw new AuthApiError(response.status, "Sign out could not be completed.");
+    authQueryClient?.removeQueries({ queryKey: ["auth-session"] });
   },
   async csrfHeaders(): Promise<Record<string, string>> {
-    const session = await this.session();
-    if (!session.csrfToken) throw new AuthApiError(403, "The session did not provide a CSRF token.");
-    return { "X-CSRF-Token": session.csrfToken };
+    const cached = authQueryClient?.getQueryData<AuthSession>(["auth-session"]);
+    if (cached?.csrfToken) return { "X-CSRF-Token": cached.csrfToken };
+    return this.refreshCsrfHeaders();
   },
 };

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from authlib.oidc.core import CodeIDToken
 from fastapi.testclient import TestClient
 
@@ -182,6 +185,50 @@ class AuthenticationTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_session_last_seen_is_throttled_to_one_write_per_minute(self) -> None:
+        self.user()
+        db = connect(self.db_path)
+        cookie = create_session(db, "u1", self.settings)
+        db.commit()
+        sid = cookie.split(".", 1)[0]
+        original = db.execute("SELECT last_seen_at FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+        load_session(db, cookie)
+        self.assertEqual(db.execute("SELECT last_seen_at FROM sessions WHERE id=?", (sid,)).fetchone()[0],
+                         original)
+        stale = (datetime.now(timezone.utc) - timedelta(seconds=61)).isoformat(timespec="seconds")
+        db.execute("UPDATE sessions SET last_seen_at=? WHERE id=?", (stale, sid))
+        load_session(db, cookie)
+        updated = db.execute("SELECT last_seen_at FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+        self.assertNotEqual(updated, stale)
+        db.close()
+
+    def test_production_settings_require_https_origin_and_secure_cookie(self) -> None:
+        with self.assertRaisesRegex(ValueError, "IIHS_PUBLIC_ORIGIN"):
+            create_app(Settings(None, None, None, None, 3600, True, None, environment="production"))
+        with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+            create_app(Settings(None, None, None, None, 3600, True, "http://archive.example",
+                                environment="production"))
+        with self.assertRaisesRegex(ValueError, "Secure session cookies"):
+            create_app(Settings(None, None, None, None, 3600, False, "https://archive.example",
+                                environment="production"))
+        create_app(Settings(None, None, None, None, 3600, True, "https://archive.example",
+                            environment="production"))
+
+    def test_unhandled_request_is_logged_and_returns_generic_body_with_request_id(self) -> None:
+        app = create_app(self.settings, self.db_path)
+
+        def fail():
+            raise RuntimeError("sensitive exception detail")
+
+        app.add_api_route("/synthetic-error", fail)
+        with TestClient(app, base_url="https://testserver", raise_server_exceptions=False) as client:
+            with self.assertLogs("app.main", level=logging.ERROR) as captured:
+                response = client.get("/synthetic-error")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"detail": "Internal server error"})
+        self.assertTrue(response.headers.get("x-request-id"))
+        self.assertIn(response.headers["x-request-id"], captured.output[0])
+
     def test_session_creation_rejects_inactive_accounts(self) -> None:
         self.user(status="LOCKED")
         db = connect(self.db_path)
@@ -230,6 +277,19 @@ class AuthenticationTests(unittest.TestCase):
         db.close()
         response = self.client.get("/auth/session", cookies={SESSION_COOKIE: cookie})
         self.assertEqual(set(response.json()), {"id", "display_name", "email", "role", "status", "password_change_required"})
+
+    def test_protected_request_reuses_one_dependency_managed_auth_connection(self) -> None:
+        self.user()
+        db = connect(self.db_path)
+        cookie = create_session(db, "u1", self.settings)
+        db.commit()
+        db.close()
+        from app.auth import database
+
+        with patch("app.auth.database.connect", wraps=database.connect) as open_connection:
+            response = self.client.get("/api/health", cookies={SESSION_COOKIE: cookie})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(open_connection.call_count, 1)
 
     def test_archive_and_settings_apis_require_active_authorized_sessions(self) -> None:
         requests = [

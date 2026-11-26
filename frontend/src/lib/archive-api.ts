@@ -3,11 +3,15 @@ import { authApi } from "@/lib/auth-api";
 
 async function request<T>(path: string, init?: RequestInit, csrf = false): Promise<T> {
   const csrfHeaders = csrf ? await authApi.csrfHeaders() : {};
-  const response = await fetch(path, {
-    ...init,
-    credentials: "same-origin",
-    headers: { Accept: "application/json", ...init?.headers, ...csrfHeaders },
-  });
+  const send = (headers: Record<string, string>) => fetch(path, {
+      ...init,
+      credentials: "same-origin",
+      headers: { Accept: "application/json", ...init?.headers, ...headers },
+    });
+  let response = await send(csrfHeaders);
+  if (csrf && response.status === 403) {
+    response = await send(await authApi.refreshCsrfHeaders());
+  }
   if (response.status === 401 && typeof window !== "undefined") window.location.assign("/");
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;

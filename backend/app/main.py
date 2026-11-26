@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import JSONResponse
+from starlette import status
 
 from app.api.routes.auth import register_oauth, router as auth_router
 from app.api.routes.local_auth import router as local_auth_router
@@ -44,6 +45,7 @@ def create_app(
     settings_service: SettingsService | None = None,
 ) -> FastAPI:
     config = settings or Settings.from_env()
+    config.validate()
     base_engine = engine_settings or EngineSettings.from_env()
     configured_settings_path = settings_path or os.getenv("IIHS_SETTINGS_PATH")
     if configured_settings_path is None and db_path is not None:
@@ -88,11 +90,18 @@ def create_app(
 
     @application.middleware("http")
     async def request_id(request: Request, call_next):
-        request.state.request_id = str(uuid.uuid4())
+        request_id_value = str(uuid.uuid4())
+        request.state.request_id = request_id_value
         try:
-            return await call_next(request)
+            response = await call_next(request)
         except Exception:
-            return JSONResponse({"detail": "Internal server error"}, status_code=500)
+            logging.getLogger(__name__).exception("Unhandled request error (request_id=%s)", request_id_value)
+            response = JSONResponse(
+                {"detail": "Internal server error"},
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        response.headers["X-Request-ID"] = request_id_value
+        return response
 
     application.add_middleware(OIDCFlowSessionMiddleware, settings=config, db_path=db_path)
     return application

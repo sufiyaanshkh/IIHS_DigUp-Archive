@@ -15,8 +15,10 @@ class LoginRejected(ValueError):
 
 
 def authenticate_member(db_path: str | None, tenant_id: str, object_id: str,
-                        email: str, display_name: str, request_id: str | None) -> sqlite3.Row:
-    connection = connect(db_path)
+                        email: str, display_name: str, request_id: str | None,
+                        *, connection: sqlite3.Connection | None = None) -> sqlite3.Row:
+    owns_connection = connection is None
+    connection = connection or connect(db_path)
     try:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
@@ -52,14 +54,20 @@ def authenticate_member(db_path: str | None, tenant_id: str, object_id: str,
         connection.rollback()
         raise
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()
 
 
-def audit_failure(db_path: str | None, reason: str, request_id: str | None) -> None:
-    connection = connect(db_path)
+def audit_failure(db_path: str | None, reason: str, request_id: str | None,
+                  *, connection: sqlite3.Connection | None = None) -> None:
+    owns_connection = connection is None
+    connection = connection or connect(db_path)
     try:
+        if connection.in_transaction:
+            connection.rollback()
         connection.execute("BEGIN IMMEDIATE")
         audit(connection, "authentication.failed", "FAILURE", reason=reason, request_id=request_id)
         connection.commit()
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()

@@ -80,6 +80,7 @@ class OIDCFlowSessionMiddleware:
         flow_hash = hashlib.sha256(flow_secret.encode()).hexdigest()
         session: dict[str, Any] = {}
         connection = connect(self.db_path)
+        scope.setdefault("state", {})["auth_db"] = connection
         try:
             row = connection.execute(
                 "SELECT flow_data, expires_at FROM oidc_flow_sessions WHERE flow_secret_hash=?",
@@ -90,8 +91,10 @@ class OIDCFlowSessionMiddleware:
                     session = json.loads(row["flow_data"])
                 except (TypeError, json.JSONDecodeError):
                     session = {}
-        finally:
+        except Exception:
             connection.close()
+            scope["state"].pop("auth_db", None)
+            raise
         scope["session"] = session
         response_started = False
 
@@ -105,23 +108,19 @@ class OIDCFlowSessionMiddleware:
                     response_cookie_name = FLOW_COOKIE_PREFIX + new_state if FLOW_STATE.fullmatch(new_state) else ""
                 else:
                     response_cookie_name = flow_cookie_name
-                db = connect(self.db_path)
-                try:
-                    db.execute("DELETE FROM oidc_flow_sessions WHERE expires_at <= ?", (iso_now(),))
-                    if session:
-                        now = utc_now()
-                        db.execute(
-                            "INSERT INTO oidc_flow_sessions(flow_secret_hash, flow_data, created_at, expires_at) "
-                            "VALUES(?,?,?,?) ON CONFLICT(flow_secret_hash) DO UPDATE SET "
-                            "flow_data=excluded.flow_data, expires_at=excluded.expires_at",
-                            (flow_hash, json.dumps(session, separators=(",", ":")),
-                             now.isoformat(timespec="seconds"),
-                             (now + timedelta(seconds=FLOW_TTL_SECONDS)).isoformat(timespec="seconds")),
-                        )
-                    else:
-                        db.execute("DELETE FROM oidc_flow_sessions WHERE flow_secret_hash=?", (flow_hash,))
-                finally:
-                    db.close()
+                connection.execute("DELETE FROM oidc_flow_sessions WHERE expires_at <= ?", (iso_now(),))
+                if session:
+                    now = utc_now()
+                    connection.execute(
+                        "INSERT INTO oidc_flow_sessions(flow_secret_hash, flow_data, created_at, expires_at) "
+                        "VALUES(?,?,?,?) ON CONFLICT(flow_secret_hash) DO UPDATE SET "
+                        "flow_data=excluded.flow_data, expires_at=excluded.expires_at",
+                        (flow_hash, json.dumps(session, separators=(",", ":")),
+                         now.isoformat(timespec="seconds"),
+                         (now + timedelta(seconds=FLOW_TTL_SECONDS)).isoformat(timespec="seconds")),
+                    )
+                else:
+                    connection.execute("DELETE FROM oidc_flow_sessions WHERE flow_secret_hash=?", (flow_hash,))
                 response_headers = list(message.get("headers", []))
                 if session and response_cookie_name:
                     cookie = (f"{response_cookie_name}={flow_secret}; Path=/; Max-Age={FLOW_TTL_SECONDS}; "
@@ -134,7 +133,11 @@ class OIDCFlowSessionMiddleware:
                 message["headers"] = response_headers
             await send(message)
 
-        await self.app(scope, receive, send_with_flow)
+        try:
+            await self.app(scope, receive, send_with_flow)
+        finally:
+            connection.close()
+            scope["state"].pop("auth_db", None)
 
 
 def build_oauth(settings: Settings):

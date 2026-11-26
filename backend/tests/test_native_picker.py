@@ -207,7 +207,7 @@ class NativePickerRouteTests(unittest.TestCase):
             self.app.state.settings = settings
             self.app.state.db_path = None
             self.app.dependency_overrides.clear()
-            with patch("app.auth.authorization.connect", side_effect=lambda _: connection()), \
+            with patch("app.auth.database.connect", side_effect=lambda _: connection()), \
                     patch("app.settings.routes.choose_folders", return_value=[]) as choose:
                 self.assertEqual(self.client.post("/api/settings/folders/native-roots").status_code, 401)
                 self.client.cookies.set(SESSION_COOKIE, cookie)

@@ -98,12 +98,12 @@ export function AdminShell({ isSuperAdmin }: { isSuperAdmin: boolean }) {
       {notice ? <p role="status" className="mt-4 text-sm text-emerald-700">{notice}</p> : null}
       <section className="mt-6" aria-labelledby="create-user">
         <h2 id="create-user" className="text-base font-semibold">Create a local account</h2>
-        <p className="mt-1 text-xs text-ink/60">Use at least 12 characters, 8 distinct characters, and three of lowercase, uppercase, number, and symbol. Share the temporary password securely; the user must change it at first sign-in.</p>
+        <p className="mt-1 text-xs text-ink/60">Use 8–128 characters, including a letter, number and special character. Share the temporary password securely; the user must change it at first sign-in.</p>
         <form onSubmit={create} className="mt-3 grid max-w-5xl gap-3 md:grid-cols-2">
           <label className={labelClass}>Name<input className={fieldClass} name="name" minLength={2} maxLength={120} required /></label>
           <label className={labelClass}>Email<input className={fieldClass} name="email" type="email" maxLength={254} required /></label>
           <label className={labelClass}>Role<select className={fieldClass} name="role" defaultValue="EMPLOYEE">{roles.map((role) => <option key={role} value={role}>{role}</option>)}</select></label>
-          <label className={labelClass}>Temporary password<input className={fieldClass} name="password" type="password" autoComplete="new-password" minLength={12} maxLength={128} required /></label>
+          <label className={labelClass}>Temporary password<input className={fieldClass} name="password" type="password" autoComplete="new-password" required /></label>
           <div><Button type="submit" disabled={busy}>Create account</Button></div>
         </form>
       </section>
@@ -158,6 +158,7 @@ function UserEditor({ user, roles, busy, onSave, onReset }: {
   }
 
   return <div className="rounded border border-rule-grey/40 p-3">
+  {user.status_change_reason === "pending_registration_approval" ? <p className="mb-2 text-sm">Registration awaiting administrator approval. Set status to ACTIVE to approve.</p> : null}
   <form onSubmit={save} className="grid gap-2 md:grid-cols-4">
     <label className={labelClass}>Name<input className={fieldClass} name="name" defaultValue={user.display_name} minLength={2} maxLength={120} required /></label>
     <label className={labelClass}>Email ({user.identity})<input className={fieldClass} name="email" type="email" defaultValue={user.email} disabled={user.identity === "entra"} required /></label>
@@ -166,7 +167,7 @@ function UserEditor({ user, roles, busy, onSave, onReset }: {
     <div><Button type="submit" variant="outline" size="small" disabled={busy}>Save changes</Button></div>
   </form>
   {user.identity === "local" ? <form onSubmit={reset} className="mt-3 flex flex-wrap items-end gap-2 border-t border-rule-grey/30 pt-3">
-    <label className={labelClass}>New temporary password<input className={fieldClass} name="temporaryPassword" type="password" autoComplete="new-password" minLength={12} maxLength={128} required /></label>
+    <label className={labelClass}>New temporary password<input className={fieldClass} name="temporaryPassword" type="password" autoComplete="new-password" required /></label>
     <Button type="submit" variant="outline" size="small" disabled={busy}>Reset password</Button>
   </form> : null}
   </div>;

@@ -4,6 +4,7 @@ import hashlib
 import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 
 from argon2 import PasswordHasher
@@ -31,16 +32,11 @@ def validate_name(value: str) -> str:
 
 
 def hash_password(password: str) -> str:
-    if not 12 <= len(password) <= 128 or len(password.encode("utf-8")) > 512:
-        raise ValueError("Password must contain 12 to 128 characters")
-    groups = (
-        any(character.islower() for character in password),
-        any(character.isupper() for character in password),
-        any(character.isdigit() for character in password),
-        any(not character.isalnum() for character in password),
-    )
-    if sum(groups) < 3 or len(set(password)) < 8:
-        raise ValueError("Password must contain at least 8 distinct characters and 3 of: lowercase, uppercase, number, symbol")
+    if not 8 <= len(password) <= 128 or len(password.encode("utf-8")) > 512:
+        raise ValueError("Password must contain 8 to 128 characters")
+    if not (re.search(r"[A-Za-z]", password) and re.search(r"[0-9]", password)
+            and any(unicodedata.category(character)[0] in ("P", "S") for character in password)):
+        raise ValueError("Password must contain a letter, a number, and a special character")
     return _hasher.hash(password)
 
 
@@ -56,22 +52,26 @@ def verify_password(encoded: str | None, password: str) -> bool:
 def create_local_user(
     db: sqlite3.Connection, *, email: str, display_name: str, password_hash: str,
     role: str, must_change_password: bool, actor: str | None, request_id: str | None,
+    pending_approval: bool = False,
 ) -> str:
     email = normalize_email(email)
     name = validate_name(display_name)
     user_id = str(uuid.uuid4())
     now = utc_iso()
+    status = "SUSPENDED" if pending_approval else "ACTIVE"
     db.execute(
-        "INSERT INTO users(id,entra_tenant_id,entra_object_id,email,display_name,role,status,created_at,updated_at) "
-        "VALUES(?,NULL,NULL,?,?,?,'ACTIVE',?,?)",
-        (user_id, email, name, role, now, now),
+        "INSERT INTO users(id,entra_tenant_id,entra_object_id,email,display_name,role,status,"
+        "status_change_reason,created_at,updated_at) VALUES(?,NULL,NULL,?,?,?,?,?,?,?)",
+        (user_id, email, name, role, status,
+         "pending_registration_approval" if pending_approval else None, now, now),
     )
     db.execute(
         "INSERT INTO local_credentials(user_id,email_normalized,password_hash,must_change_password) "
         "VALUES(?,?,?,?)", (user_id, email, password_hash, int(must_change_password)),
     )
     audit(db, "user.created", "SUCCESS", actor=actor, target=user_id,
-          after=f'{{"role":"{role}","status":"ACTIVE"}}', request_id=request_id)
+          after=f'{{"role":"{role}","status":"{status}"}}',
+          request_id=request_id)
     return user_id
 
 
@@ -94,3 +94,56 @@ def check_rate_limit(db: sqlite3.Connection, category: str, client: str) -> bool
     except sqlite3.Error:
         db.rollback()
         raise
+
+
+def _rate_limit_keys(category: str, client_ip: str, identity: str | None) -> tuple[str, ...]:
+    values = [f"{category}:ip:{client_ip}"]
+    if identity:
+        values.append(f"{category}:identity:{identity}")
+    return tuple(hashlib.sha256(value.encode()).hexdigest() for value in values)
+
+
+def rate_limit_retry_after(
+    db: sqlite3.Connection, category: str, client_ip: str, identity: str | None = None,
+    *, limit: int = 20, window_seconds: int = 900,
+) -> int | None:
+    now = int(time.time())
+    retry_after = []
+    for key in _rate_limit_keys(category, client_ip, identity):
+        row = db.execute("SELECT attempts,window_start FROM local_auth_attempts WHERE key=?", (key,)).fetchone()
+        if row and row["window_start"] > now - window_seconds and row["attempts"] >= limit:
+            retry_after.append(max(1, row["window_start"] + window_seconds - now))
+    return min(retry_after) if retry_after else None
+
+
+def record_auth_failure(
+    db: sqlite3.Connection, category: str, client_ip: str, identity: str | None = None,
+    *, window_seconds: int = 900,
+) -> None:
+    now = int(time.time())
+    owns_transaction = not db.in_transaction
+    if owns_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        for key in _rate_limit_keys(category, client_ip, identity):
+            row = db.execute("SELECT attempts,window_start FROM local_auth_attempts WHERE key=?", (key,)).fetchone()
+            if row and row["window_start"] > now - window_seconds:
+                db.execute("UPDATE local_auth_attempts SET attempts=? WHERE key=?", (row["attempts"] + 1, key))
+            else:
+                db.execute(
+                    "INSERT OR REPLACE INTO local_auth_attempts(key,attempts,window_start) VALUES(?,?,?)",
+                    (key, 1, now),
+                )
+        if owns_transaction:
+            db.commit()
+    except sqlite3.Error:
+        if owns_transaction:
+            db.rollback()
+        raise
+
+
+def clear_auth_failures(
+    db: sqlite3.Connection, category: str, client_ip: str, identity: str | None = None,
+) -> None:
+    db.executemany("DELETE FROM local_auth_attempts WHERE key=?",
+                   ((key,) for key in _rate_limit_keys(category, client_ip, identity)))

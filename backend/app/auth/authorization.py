@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import hmac
+import sqlite3
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request
 
-from app.auth.database import connect
+from app.auth.database import get_db
 from app.auth.sessions import SESSION_COOKIE, csrf_token, load_session
 
 
@@ -20,24 +21,26 @@ class AuthenticatedSession:
     must_change_password: bool
 
 
-def active_session(request: Request) -> AuthenticatedSession:
-    connection = connect(request.app.state.db_path)
-    try:
-        loaded = load_session(connection, request.cookies.get(SESSION_COOKIE))
-        if loaded is None:
-            raise HTTPException(status_code=401, detail="Authentication required")
-        user, secret = loaded
-        return AuthenticatedSession(
-            user_id=user["id"],
-            session_id=user["session_id"],
-            role=user["role"],
-            email=user["email"],
-            display_name=user["display_name"],
-            csrf=csrf_token(secret),
-            must_change_password=bool(user["must_change_password"]),
-        )
-    finally:
-        connection.close()
+def active_session(request: Request, connection: sqlite3.Connection = Depends(get_db)) -> AuthenticatedSession:
+    return session_from_connection(request, connection)
+
+
+def session_from_connection(request: Request, connection: sqlite3.Connection) -> AuthenticatedSession:
+    loaded = load_session(connection, request.cookies.get(SESSION_COOKIE))
+    if loaded is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    user, secret = loaded
+    session = AuthenticatedSession(
+        user_id=user["id"],
+        session_id=user["session_id"],
+        role=user["role"],
+        email=user["email"],
+        display_name=user["display_name"],
+        csrf=csrf_token(secret),
+        must_change_password=bool(user["must_change_password"]),
+    )
+    request.state.authenticated_session = session
+    return session
 
 
 def current_session(session: AuthenticatedSession = Depends(active_session)) -> AuthenticatedSession:

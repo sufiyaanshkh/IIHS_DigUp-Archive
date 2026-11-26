@@ -8,7 +8,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from app.auth.database import MIGRATIONS_DIR, MigrationError, migrate
+from app.auth.database import MIGRATIONS_DIR, MigrationError, connect as auth_connect, migrate
 
 
 class AuthDatabaseTests(unittest.TestCase):
@@ -67,6 +67,16 @@ class AuthDatabaseTests(unittest.TestCase):
         self.assertEqual([row[0] for row in rows], [
             "001_initial_auth_schema.sql", "002_oidc_flow_sessions.sql", "003_local_auth.sql"
         ])
+
+    def test_connect_does_not_chmod_database_per_connection(self) -> None:
+        from app.auth import database
+
+        with patch("app.auth.database._chmod_database") as chmod:
+            first = auth_connect(self.db_path)
+            second = auth_connect(self.db_path)
+            first.close()
+            second.close()
+        chmod.assert_not_called()
 
     def test_failed_migration_rolls_back_its_schema_changes(self) -> None:
         migrations = Path(self.temp_dir.name) / "migrations"
