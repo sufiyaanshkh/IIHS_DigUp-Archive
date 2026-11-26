@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus, type FaceScanStatus } from "@/lib/faces-api";
 import { ArchiveApiError } from "@/lib/archive-api";
 import { settingsApi } from "@/lib/settings-api";
+import { FaceCalibrationPanel } from "@/components/settings/face-calibration-panel";
 
 type FolderSelection = { rootId: string; relativePath: string };
 type PersonDraft = {
@@ -343,6 +344,8 @@ export function PeoplePanel({
     <div className="space-y-5">
       {error && <p role="alert" className="rounded-md border border-brick/25 bg-[#fff6f3] px-3 py-2 text-sm text-brick">{error}</p>}
       {notice && <p role="status" className="rounded-md border border-emerald-700/20 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">{notice}</p>}
+
+      <FaceCalibrationPanel />
 
       <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
         <div className="border-b border-rule-grey/35 px-4 py-3 sm:px-5">

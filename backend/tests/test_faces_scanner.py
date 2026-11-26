@@ -183,13 +183,61 @@ class FaceScannerTests(unittest.TestCase):
         with connect(self.config) as connection:
             media_count = connection.execute("SELECT COUNT(*) FROM media_files").fetchone()[0]
             detection_count = connection.execute("SELECT COUNT(*) FROM detections").fetchone()[0]
+            review = connection.execute(
+                "SELECT status FROM review WHERE detection_id=(SELECT id FROM detections LIMIT 1)"
+            ).fetchone()
+            quality = json.loads(connection.execute(
+                "SELECT quality FROM detections LIMIT 1"
+            ).fetchone()["quality"])
         after = hashlib.sha256(self.index_path.read_bytes()).hexdigest()
         self.assertEqual(first["state"], "completed")
         self.assertEqual((first["done"], first["detections"]), (1, 1))
         self.assertEqual((second["done"], second["total"]), (0, 0))
         self.assertEqual(media_count, 1)
         self.assertEqual(detection_count, 1)
+        self.assertEqual(review["status"], "open")
+        self.assertIn("lighting_mean", quality)
+        self.assertIn("pose_estimate", quality)
         self.assertEqual(after, before)
+
+    def test_auto_accept_requires_minimum_calibration_labels_and_skips_review_queue(self) -> None:
+        self._add_indexed_image()
+        pipeline_version = f"faces-v1:{self.adapter.model_id}"
+        calibration = {
+            "valid": True,
+            "model_id": self.adapter.model_id,
+            "pipeline_version": pipeline_version,
+            "validation_count": 1,
+            "positives": 1,
+            "negatives": 0,
+            "auto_accept_enabled": True,
+            "thresholds": {
+                "global": {"review": 0.5, "auto_accept": 0.9},
+                "by_person": {"person-1": {"review": 0.5, "auto_accept": 0.9}},
+            },
+        }
+        with connect(self.config) as connection:
+            connection.execute(
+                "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('face_calibration',?,'now')",
+                (json.dumps(calibration),),
+            )
+        self._scan()
+        with connect(self.config) as connection:
+            status = connection.execute("SELECT status FROM detections").fetchone()["status"]
+        self.assertEqual(status, "review")
+
+        calibration.update({"validation_count": 20, "positives": 10, "negatives": 10})
+        with connect(self.config) as connection:
+            connection.execute(
+                "UPDATE pipeline_meta SET value=? WHERE key='face_calibration'",
+                (json.dumps(calibration),),
+            )
+        self._scan(rescan_all=True)
+        with connect(self.config) as connection:
+            statuses = connection.execute("SELECT status FROM detections").fetchall()
+            review_count = connection.execute("SELECT COUNT(*) FROM review").fetchone()[0]
+        self.assertEqual([row["status"] for row in statuses], ["auto"])
+        self.assertEqual(review_count, 0)
 
     def test_changed_and_moved_files_get_new_media_keys_without_pruning_old_records(self) -> None:
         path = self._add_indexed_image()

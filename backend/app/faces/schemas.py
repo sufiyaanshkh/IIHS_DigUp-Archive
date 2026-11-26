@@ -110,3 +110,33 @@ class MediaScanRequest(StrictFaceModel):
         if self.person_id is not None and self.rescan_all:
             raise ValueError("A person rescan and full rescan cannot be combined")
         return self
+
+
+class ReviewDecisionRequest(StrictFaceModel):
+    action: Literal["confirm", "reject", "someone_else"]
+    person_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def normalize_reason(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("A review reason is required")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_person_choice(self):
+        if self.action == "someone_else" and self.person_id is None:
+            raise ValueError("Choose a person for a someone-else decision")
+        if self.action != "someone_else" and self.person_id is not None:
+            raise ValueError("A person can only be selected for a someone-else decision")
+        return self
+
+
+class CalibrationRequest(StrictFaceModel):
+    target_false_match_rate: float = Field(default=0.01, ge=0.0, le=0.1)
+
+
+class AutoAcceptRequest(StrictFaceModel):
+    enabled: bool

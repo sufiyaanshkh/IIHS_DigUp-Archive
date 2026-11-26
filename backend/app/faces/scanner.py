@@ -29,7 +29,9 @@ from app.faces.enrollment import (
     EnrollmentError,
     _detect,
     _embedding,
+    _lighting,
     _open_image,
+    _pose,
     _read_stable_file,
     _sharpness,
 )
@@ -319,15 +321,117 @@ def _references(config: FacesConfig, adapter: FaceModelAdapter) -> list:
     return references
 
 
-def _match_person(embedding: tuple[float, ...], references: list) -> tuple[str | None, float, float]:
+def _hard_negatives(config: FacesConfig, adapter: FaceModelAdapter) -> list:
+    crypto = FaceCrypto(config.encryption_key)
+    with connect(config) as connection:
+        rows = connection.execute(
+            "SELECT negative.id,negative.person_id,negative.embedding "
+            "FROM face_hard_negatives AS negative "
+            "JOIN people ON people.id=negative.person_id "
+            "WHERE negative.model_id=? AND people.status='active' "
+            "AND people.consent_state IN ('consented','lawful_basis')",
+            (adapter.model_id,),
+        ).fetchall()
+    negatives = []
+    for row in rows:
+        raw = crypto.decrypt(
+            row["embedding"], associated_data=f"hard-negative:{row['id']}".encode()
+        )
+        if len(raw) != adapter.embedding_dim * 4:
+            raise ScanSafetyError("A hard-negative embedding has an invalid shape")
+        vector = tuple(struct.unpack(f"<{adapter.embedding_dim}f", raw))
+        if not all(math.isfinite(value) for value in vector):
+            raise ScanSafetyError("A hard-negative embedding contains invalid values")
+        negatives.append((row["person_id"], vector))
+    return negatives
+
+
+def _calibration_for_scan(
+    config: FacesConfig,
+    *,
+    model_id: str,
+    pipeline_version: str,
+) -> dict:
+    with connect(config) as connection:
+        row = connection.execute(
+            "SELECT value FROM pipeline_meta WHERE key='face_calibration'"
+        ).fetchone()
+    if row is None:
+        return {}
+    try:
+        value = json.loads(row["value"])
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if (
+        not isinstance(value, dict)
+        or value.get("model_id") != model_id
+        or value.get("pipeline_version") != pipeline_version
+        or value.get("valid") is not True
+    ):
+        return {}
+    enough_labels = (
+        isinstance(value.get("validation_count"), int)
+        and value["validation_count"] >= 20
+        and isinstance(value.get("positives"), int)
+        and value["positives"] >= 5
+        and isinstance(value.get("negatives"), int)
+        and value["negatives"] >= 5
+    )
+    thresholds = value.get("thresholds")
+    global_thresholds = thresholds.get("global") if isinstance(thresholds, dict) else None
+    global_auto = (
+        global_thresholds.get("auto_accept")
+        if isinstance(global_thresholds, dict) else None
+    )
+    valid_auto_threshold = (
+        isinstance(global_auto, (int, float))
+        and math.isfinite(global_auto)
+        and -1 <= global_auto <= 1
+    )
+    if (
+        (not enough_labels or not valid_auto_threshold)
+        and value.get("auto_accept_enabled") is True
+    ):
+        value["auto_accept_enabled"] = False
+    return value
+
+
+def _match_person(
+    embedding: tuple[float, ...],
+    references: list,
+    *,
+    negatives: list | None = None,
+    minimum_scores: dict[str, float] | None = None,
+    default_minimum: float = 0.45,
+) -> tuple[str | None, float, float]:
     best: dict[str, float] = {}
     for person_id, reference in references:
         score = _cosine(embedding, reference)
         best[person_id] = max(score, best.get(person_id, -1.0))
-    ranked = sorted(best.items(), key=lambda item: item[1], reverse=True)
-    if not ranked:
+    if not best:
         return None, -1.0, -1.0
-    return ranked[0][0], ranked[0][1], ranked[1][1] if len(ranked) > 1 else -1.0
+    nearest_negative: dict[str, float] = {}
+    for person_id, negative in negatives or ():
+        score = _cosine(embedding, negative)
+        nearest_negative[person_id] = max(score, nearest_negative.get(person_id, -1.0))
+    score_ranked = sorted(best.items(), key=lambda item: item[1], reverse=True)
+    eligible = []
+    for person_id, score in score_ranked:
+        required = max(
+            default_minimum,
+            (minimum_scores or {}).get(person_id, default_minimum),
+            nearest_negative.get(person_id, -1.0) + 0.05,
+        )
+        if score >= required:
+            eligible.append((person_id, score))
+    if not eligible:
+        return None, score_ranked[0][1], score_ranked[1][1] if len(score_ranked) > 1 else -1.0
+    person_id, score = eligible[0]
+    runner_up = max(
+        (other_score for other_id, other_score in best.items() if other_id != person_id),
+        default=-1.0,
+    )
+    return person_id, score, runner_up
 
 
 def _read_control(control_path: Path) -> dict:
@@ -399,6 +503,8 @@ def _prepare_detections(
     adapter: FaceModelAdapter,
     media: IndexedMedia,
     references: list,
+    negatives: list,
+    calibration: dict,
     person_id: str | None,
     frame_extractor: Callable[[Path], Iterator[tuple[int | None, bytes]]],
 ) -> list[dict]:
@@ -406,6 +512,31 @@ def _prepare_detections(
     records: list[dict] = []
     frames = _image_frames(media.path) if media.kind == "image" else frame_extractor(media.path)
     crypto = FaceCrypto(config.encryption_key)
+    thresholds = calibration.get("thresholds", {})
+    per_person_value = thresholds.get("by_person") if isinstance(thresholds, dict) else None
+    per_person = per_person_value if isinstance(per_person_value, dict) else {}
+    minimum_scores = {
+        key: value["review"]
+        for key, value in per_person.items()
+        if isinstance(key, str)
+        and isinstance(value, dict)
+        and isinstance(value.get("review"), (int, float))
+        and math.isfinite(value["review"])
+        and -1 <= value["review"] <= 1
+    }
+    global_value = thresholds.get("global") if isinstance(thresholds, dict) else None
+    global_thresholds = global_value if isinstance(global_value, dict) else {}
+    auto_threshold = global_thresholds.get("auto_accept")
+    auto_thresholds = {
+        key: value["auto_accept"]
+        for key, value in per_person.items()
+        if isinstance(key, str)
+        and isinstance(value, dict)
+        and isinstance(value.get("auto_accept"), (int, float))
+        and math.isfinite(value["auto_accept"])
+        and -1 <= value["auto_accept"] <= 1
+    }
+    auto_accept_enabled = calibration.get("auto_accept_enabled") is True
     for frame_ms, data in frames:
         rgb, bgr = _open_image(data)
         sharpness = _sharpness(bgr)
@@ -418,11 +549,28 @@ def _prepare_detections(
                     or height < config.min_face_size or sharpness < config.min_sharpness):
                 continue
             embedding = _embedding(adapter, bgr, face)
-            matched_person, score, runner_up = _match_person(embedding, references)
+            matched_person, score, runner_up = _match_person(
+                embedding,
+                references,
+                negatives=negatives,
+                minimum_scores=minimum_scores,
+                default_minimum=config.same_person_min_similarity,
+            )
             if matched_person is None or score < config.same_person_min_similarity:
                 continue
             if person_id is not None and matched_person != person_id:
                 continue
+            pose_estimate = _pose(face, config.profile_pose_ratio)
+            lighting_mean, lighting_std = _lighting(bgr, face.bbox)
+            person_auto_threshold = auto_thresholds.get(matched_person, auto_threshold)
+            status = (
+                "auto"
+                if auto_accept_enabled
+                and isinstance(person_auto_threshold, (int, float))
+                and math.isfinite(person_auto_threshold)
+                and score >= person_auto_threshold
+                else "review"
+            )
             detection_id = uuid.uuid4().hex
             clamped_x = max(0.0, min(1.0, x / rgb.width))
             clamped_y = max(0.0, min(1.0, y / rgb.height))
@@ -437,13 +585,20 @@ def _prepare_detections(
                 ),
                 "det_score": float(face.score),
                 "quality": json.dumps(
-                    {"width": float(width), "height": float(height)},
+                    {
+                        "width": float(width),
+                        "height": float(height),
+                        "pose_estimate": pose_estimate,
+                        "lighting_mean": lighting_mean,
+                        "lighting_std": lighting_std,
+                    },
                     separators=(",", ":"),
+                    sort_keys=True,
                 ),
                 "person_id": matched_person,
                 "match_score": score,
                 "runner_up_score": runner_up,
-                "status": "review",
+                "status": status,
                 "model_id": adapter.model_id,
                 "embedding": crypto.encrypt(
                     struct.pack(f"<{len(embedding)}f", *embedding),
@@ -533,6 +688,7 @@ def _commit_detections(
                 "DELETE FROM detections WHERE media_id=? AND person_id=?",
                 (media_id, person_id),
             )
+        created_at = _utc_now()
         connection.executemany(
             "INSERT INTO detections(id,media_id,frame_ms,bbox,det_score,quality,person_id,"
             "match_score,runner_up_score,status,model_id,embedding,created_at) "
@@ -540,8 +696,17 @@ def _commit_detections(
             [
                 (row["id"], media_id, row["frame_ms"], row["bbox"], row["det_score"],
                  row["quality"], row["person_id"], row["match_score"], row["runner_up_score"],
-                 row["status"], row["model_id"], row["embedding"], _utc_now())
+                 row["status"], row["model_id"], row["embedding"], created_at)
                 for row in detections
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO review(id,detection_id,proposed_person_id,status,created_at,updated_at) "
+            "VALUES(?,?,?,'open',?,?)",
+            [
+                (row["id"], row["id"], row["person_id"], created_at, created_at)
+                for row in detections
+                if row["status"] == "review"
             ],
         )
         connection.execute(
@@ -583,9 +748,15 @@ def scan_index(
     try:
         media_files = enumerate_indexed_media(settings)
         references = _references(config, adapter)
+        negatives = _hard_negatives(config, adapter)
         if not references:
             raise ScanSafetyError("No consented, active enrollment references match this model")
         pipeline_version = f"{_PIPELINE_VERSION}:{adapter.model_id}"
+        calibration = _calibration_for_scan(
+            config,
+            model_id=adapter.model_id,
+            pipeline_version=pipeline_version,
+        )
         if not rescan_all and person_id is None:
             media_files = [
                 media for media in media_files
@@ -611,6 +782,8 @@ def scan_index(
                     adapter=adapter,
                     media=media,
                     references=references,
+                    negatives=negatives,
+                    calibration=calibration,
                     person_id=person_id,
                     frame_extractor=frame_extractor or (
                         lambda path: _video_frames(path, threads=config.max_threads)

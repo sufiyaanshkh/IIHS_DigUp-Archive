@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import sqlite3
+import struct
 import tempfile
 import unittest
 from contextlib import closing
@@ -16,6 +18,7 @@ from app.auth.sessions import SESSION_COOKIE, create_session
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.faces.config import FacesConfig
+from app.faces.crypto import FaceCrypto
 from app.faces.db import connect, initialize
 from app.faces.scanner import source_root_id
 from app.main import create_app
@@ -62,6 +65,7 @@ class FaceSearchApiTests(unittest.TestCase):
         )
         migrate(self.auth_db)
         self.reviewer_cookie = self._create_user_session("reviewer", "REVIEWER")
+        self.admin_cookie = self._create_user_session("admin", "ADMIN")
         self.employee_cookie = self._create_user_session("employee", "EMPLOYEE")
 
     def tearDown(self) -> None:
@@ -131,6 +135,48 @@ class FaceSearchApiTests(unittest.TestCase):
         client = TestClient(self.app, base_url="https://testserver")
         client.cookies.set(SESSION_COOKIE, self.reviewer_cookie)
         return client
+
+    def _insert_review_detection(self) -> None:
+        detection_id = "review-detection-1"
+        model_id = self.app.state.faces.model_id
+        crypto = FaceCrypto(self.face_config.encryption_key)
+        reference_id = "review-reference-1"
+        reference = crypto.encrypt(
+            struct.pack("<2f", 1.0, 0.0),
+            associated_data=f"embedding:{reference_id}".encode(),
+        )
+        embedding = crypto.encrypt(
+            struct.pack("<2f", 0.0, 1.0),
+            associated_data=f"detection:{detection_id}".encode(),
+        )
+        with connect(self.face_config) as connection:
+            connection.execute(
+                "INSERT INTO enrollment_images"
+                "(id,person_id,relative_path,sha256,quality,embedding,model_id,accepted,created_at) "
+                "VALUES(?,?,?,?,?,?,?,1,'now')",
+                (
+                    reference_id, "person-1", "synthetic/reference.jpg", "synthetic-hash",
+                    json.dumps({"pose_estimate": "frontal", "lighting_mean": 0.5, "lighting_std": 0.2}),
+                    reference, model_id,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO detections"
+                "(id,media_id,bbox,det_score,quality,person_id,match_score,runner_up_score,status,"
+                "model_id,embedding,created_at) VALUES(?,'media-1','[0.1,0.2,0.3,0.4]',0.99,?,"
+                "'person-1',0.8,0.7,'review',?,?, 'now')",
+                (
+                    detection_id,
+                    json.dumps({"pose_estimate": "profile", "lighting_mean": 0.8, "lighting_std": 0.35}),
+                    model_id,
+                    embedding,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO review(id,detection_id,proposed_person_id,status,created_at,updated_at) "
+                "VALUES(?,?,?,'open','now','now')",
+                (detection_id, detection_id, "person-1"),
+            )
 
     def _raw_search(self) -> dict:
         metadata = self.media.stat()
@@ -280,6 +326,47 @@ class FaceSearchApiTests(unittest.TestCase):
                 "SELECT status FROM detections WHERE id='detection-1'"
             ).fetchone()["status"]
         self.assertEqual(status, "confirmed")
+
+    def test_review_queue_returns_safe_media_handle_and_records_human_decision(self) -> None:
+        self._insert_review_detection()
+        with self._client() as client:
+            queued = client.get("/api/faces/review")
+            self.assertEqual(queued.status_code, 200, queued.text)
+            payload = queued.json()
+            self.assertEqual(payload["total"], 1)
+            item = payload["detections"][0]
+            self.assertEqual(item["person_name"], "Synthetic Person")
+            self.assertEqual(item["kind"], "image")
+            self.assertNotIn("path", item)
+            self.assertNotIn("score", item)
+            self.assertNotIn("embedding", item)
+            csrf = client.get("/auth/session").headers["x-csrf-token"]
+            response = client.post(
+                "/api/faces/review/review-detection-1",
+                json={"action": "confirm", "reason": "Synthetic review"},
+                headers={"origin": "https://testserver", "x-csrf-token": csrf},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["reference_added"])
+        with connect(self.face_config) as connection:
+            review = connection.execute(
+                "SELECT status,reviewed_by,reason,reviewed_at FROM review "
+                "WHERE detection_id='review-detection-1'"
+            ).fetchone()
+        self.assertEqual(review["status"], "confirmed")
+        self.assertEqual(review["reviewed_by"], "reviewer")
+        self.assertEqual(review["reason"], "Synthetic review")
+        self.assertIsNotNone(review["reviewed_at"])
+
+    def test_calibration_controls_are_admin_only(self) -> None:
+        with self._client() as reviewer:
+            response = reviewer.get("/api/faces/calibration")
+        self.assertEqual(response.status_code, 403)
+        with TestClient(self.app, base_url="https://testserver") as admin:
+            admin.cookies.set(SESSION_COOKIE, self.admin_cookie)
+            response = admin.get("/api/faces/calibration")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["can_enable_auto_accept"])
 
     def test_plain_search_does_not_touch_face_database(self) -> None:
         self.app.state.faces.audit_person_search = Mock(

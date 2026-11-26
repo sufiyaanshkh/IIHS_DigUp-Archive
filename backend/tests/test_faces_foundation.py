@@ -55,15 +55,19 @@ class FaceFoundationTests(unittest.TestCase):
 
         with connect(config) as connection:
             migrations = connection.execute("SELECT version FROM face_migrations").fetchall()
-            self.assertEqual([row["version"] for row in migrations], [1, 2, 3])
+            self.assertEqual([row["version"] for row in migrations], [1, 2, 3, 4])
             self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             for table in (
                 "people", "enrollment_images", "media_files", "detections",
-                "review", "pipeline_meta", "face_audit",
+                "review", "pipeline_meta", "face_audit", "face_hard_negatives",
             ):
                 self.assertIsNotNone(connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone())
+            review_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(review)")
+            }
+            self.assertTrue({"reviewed_by", "reviewed_at"} <= review_columns)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(database_path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(database_path.parent.stat().st_mode), 0o700)

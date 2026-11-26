@@ -62,6 +62,8 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   });
   const facePeople = facePeopleQuery.data ?? [];
   const faceControlsEnabled = facesEnabled && effectiveScope === "archive";
+  const canReviewFaces = faceControlsEnabled
+    && ["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role);
   const activePeople = faceControlsEnabled ? people : [];
   const activeExcludedPeople = faceControlsEnabled ? excludePeople : [];
   const personFilters = activePeople.length || activeExcludedPeople.length ? {
@@ -282,7 +284,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
           onPeopleChange={setPeople}
           onExcludedPeopleChange={setExcludePeople}
         />
-        <ArchiveSectionNav active="search" />
+        <ArchiveSectionNav active="search" canReview={canReviewFaces} />
         {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 px-4 py-3 text-sm text-ink/70">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
         {faceControlsEnabled && personFilters ? <PeopleFilters
           facets={search.data?.people_facets ?? []}

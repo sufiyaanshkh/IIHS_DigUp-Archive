@@ -19,6 +19,13 @@ from pathlib import Path, PurePosixPath
 from threading import Event
 
 from app.faces.adapter import FaceModelUnavailable
+from app.faces.calibration import (
+    CalibrationInsufficientData,
+    MIN_CLASS_LABELS,
+    MIN_CALIBRATION_LABELS,
+    choose_threshold,
+    classification_metrics,
+)
 from app.faces.config import FacesConfig
 from app.faces.crypto import FaceCrypto, FaceCryptoError
 from app.faces.db import audit, connect, initialize, status_counts
@@ -31,7 +38,9 @@ from app.faces.enrollment import (
 )
 from app.faces.models import load_manifest, model_paths
 from app.faces.scanner import (
+    _PIPELINE_VERSION,
     ScanAlreadyClaimed,
+    _cosine,
     _claim_scan,
     _read_control,
     _scan_state,
@@ -59,6 +68,14 @@ class ScanConflict(RuntimeError):
 
 
 class ScanUnavailable(RuntimeError):
+    pass
+
+
+class ReviewConflict(RuntimeError):
+    pass
+
+
+class CalibrationConflict(RuntimeError):
     pass
 
 
@@ -1149,6 +1166,541 @@ class FaceService:
                 "ORDER BY display_name COLLATE NOCASE,id"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_review_queue(self, *, limit: int, offset: int) -> tuple[list[dict], int]:
+        with connect(self.config) as connection:
+            total = connection.execute(
+                "SELECT COUNT(*) FROM review r "
+                "JOIN detections d ON d.id=r.detection_id "
+                "JOIN media_files m ON m.id=d.media_id "
+                "JOIN people p ON p.id=r.proposed_person_id "
+                "WHERE r.status='open' AND d.status='review' AND m.status='done' "
+                "AND p.status='active' AND p.consent_state IN ('consented','lawful_basis')"
+            ).fetchone()[0]
+            rows = connection.execute(
+                "SELECT d.id AS detection_id,d.bbox,d.frame_ms,m.root_id,m.relative_path,"
+                "m.size,m.mtime_ns,m.kind,p.id AS person_id,p.display_name "
+                "FROM review r "
+                "JOIN detections d ON d.id=r.detection_id "
+                "JOIN media_files m ON m.id=d.media_id "
+                "JOIN people p ON p.id=r.proposed_person_id "
+                "WHERE r.status='open' AND d.status='review' AND m.status='done' "
+                "AND p.status='active' AND p.consent_state IN ('consented','lawful_basis') "
+                "ORDER BY ABS(COALESCE(d.match_score,0)-COALESCE(d.runner_up_score,-1)),"
+                "d.created_at,d.id LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], total
+
+    def review_detection(
+        self,
+        *,
+        detection_id: str,
+        action: str,
+        person_id: str | None,
+        reason: str,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        if action not in {"confirm", "reject", "someone_else"}:
+            raise ValueError("Unsupported review action")
+        now = _utc_now()
+        crypto = FaceCrypto(self.config.encryption_key)
+        reference_added = False
+        reference_reason = "no_embedding"
+        hard_negative_stored = False
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT d.id,d.person_id,d.embedding,d.model_id,d.status,d.quality,"
+                    "r.status AS review_status,r.proposed_person_id "
+                    "FROM detections d JOIN review r ON r.detection_id=d.id "
+                    "WHERE d.id=?",
+                    (detection_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError("Review detection was not found")
+                if row["status"] != "review" or row["review_status"] != "open":
+                    raise ReviewConflict("This detection has already been reviewed")
+                proposed_person_id = row["proposed_person_id"]
+                target_person_id = proposed_person_id
+                if action == "someone_else":
+                    if not person_id or person_id == proposed_person_id:
+                        raise ValueError("Choose a different person for a someone-else decision")
+                    target = connection.execute(
+                        "SELECT id FROM people WHERE id=? AND status='active' "
+                        "AND consent_state IN ('consented','lawful_basis')",
+                        (person_id,),
+                    ).fetchone()
+                    if target is None:
+                        raise ValueError("The selected person is unavailable")
+                    target_person_id = person_id
+
+                plaintext = None
+                if row["embedding"] is not None:
+                    plaintext = crypto.decrypt(
+                        row["embedding"],
+                        associated_data=f"detection:{detection_id}".encode(),
+                    )
+                    if len(plaintext) % 4:
+                        raise FaceCryptoError("Stored detection embedding has an invalid shape")
+                    vector = struct.unpack(f"<{len(plaintext) // 4}f", plaintext)
+                    if not all(math.isfinite(value) for value in vector):
+                        raise FaceCryptoError("Stored detection embedding contains invalid values")
+
+                if action in {"reject", "someone_else"} and plaintext is not None:
+                    negative_id = uuid.uuid4().hex
+                    encrypted = crypto.encrypt(
+                        plaintext,
+                        associated_data=f"hard-negative:{negative_id}".encode(),
+                    )
+                    connection.execute(
+                        "INSERT INTO face_hard_negatives"
+                        "(id,person_id,detection_id,embedding,model_id,created_by,created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (
+                            negative_id, proposed_person_id, detection_id,
+                            encrypted, row["model_id"], actor_user_id, now,
+                        ),
+                    )
+                    excess = connection.execute(
+                        "SELECT id FROM face_hard_negatives WHERE person_id=? AND id<>? "
+                        "ORDER BY created_at,id LIMIT -1 OFFSET 99",
+                        (proposed_person_id, negative_id),
+                    ).fetchall()
+                    if excess:
+                        connection.executemany(
+                            "DELETE FROM face_hard_negatives WHERE id=?",
+                            [(item["id"],) for item in excess],
+                        )
+                    hard_negative_stored = True
+
+                if action == "confirm" and plaintext is not None:
+                    reference_added, reference_reason = self._add_confirmed_reference(
+                        connection,
+                        detection_id=detection_id,
+                        person_id=target_person_id,
+                        model_id=row["model_id"],
+                        plaintext=plaintext,
+                        vector=tuple(vector),
+                        quality=row["quality"],
+                        crypto=crypto,
+                        created_at=now,
+                    )
+
+                detection_status = "rejected" if action == "reject" else "confirmed"
+                review_status = (
+                    "someone_else"
+                    if action == "someone_else"
+                    else "confirmed" if action == "confirm" else "rejected"
+                )
+                connection.execute(
+                    "UPDATE detections SET person_id=?,status=?,reviewed_by=? WHERE id=?",
+                    (
+                        proposed_person_id if action == "reject" else target_person_id,
+                        detection_status,
+                        actor_user_id,
+                        detection_id,
+                    ),
+                )
+                connection.execute(
+                    "UPDATE review SET status=?,reason=?,reviewed_by=?,reviewed_at=?,updated_at=? "
+                    "WHERE detection_id=?",
+                    (review_status, reason, actor_user_id, now, now, detection_id),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action=f"face_detection.{review_status}",
+                    request_id=request_id,
+                    target_person_id=target_person_id,
+                    details={
+                        "detection_id": detection_id,
+                        "reference_added": reference_added,
+                        "hard_negative_stored": hard_negative_stored,
+                    },
+                )
+                connection.commit()
+            except (KeyError, ValueError, ReviewConflict, sqlite3.Error, FaceCryptoError):
+                connection.rollback()
+                raise
+        return {
+            "detection_id": detection_id,
+            "status": detection_status,
+            "reference_added": reference_added,
+            "reference_reason": reference_reason,
+            "hard_negative_stored": hard_negative_stored,
+        }
+
+    def _add_confirmed_reference(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        detection_id: str,
+        person_id: str,
+        model_id: str,
+        plaintext: bytes,
+        vector: tuple[float, ...],
+        quality: str,
+        crypto: FaceCrypto,
+        created_at: str,
+    ) -> tuple[bool, str]:
+        person = connection.execute(
+            "SELECT id FROM people WHERE id=? AND status='active' "
+            "AND consent_state IN ('consented','lawful_basis')",
+            (person_id,),
+        ).fetchone()
+        if person is None:
+            return False, "person_unavailable"
+        rows = connection.execute(
+            "SELECT id,embedding,quality FROM enrollment_images WHERE person_id=? AND accepted=1 "
+            "AND embedding IS NOT NULL AND model_id=? ORDER BY created_at,id",
+            (person_id, model_id),
+        ).fetchall()
+        if len(rows) >= 15:
+            return False, "reference_cap_reached"
+        if not rows:
+            return False, "no_existing_references"
+        try:
+            detection_quality = json.loads(quality)
+        except (TypeError, json.JSONDecodeError):
+            return False, "quality_metadata_unavailable"
+        if not isinstance(detection_quality, dict):
+            return False, "quality_metadata_unavailable"
+        similarities = []
+        pose_or_lighting_varies = False
+        for existing in rows:
+            raw = crypto.decrypt(
+                existing["embedding"],
+                associated_data=f"embedding:{existing['id']}".encode(),
+            )
+            if len(raw) != len(plaintext):
+                raise FaceCryptoError("Enrollment reference has an invalid embedding shape")
+            existing_vector = struct.unpack(f"<{len(raw) // 4}f", raw)
+            if not all(math.isfinite(value) for value in existing_vector):
+                raise FaceCryptoError("Enrollment reference contains invalid values")
+            similarities.append(_cosine(vector, tuple(existing_vector)))
+            try:
+                existing_quality = json.loads(existing["quality"])
+            except (TypeError, json.JSONDecodeError):
+                existing_quality = {}
+            if not isinstance(existing_quality, dict):
+                existing_quality = {}
+            candidate_pose = detection_quality.get("pose_estimate")
+            reference_pose = existing_quality.get("pose_estimate")
+            if (
+                candidate_pose in {"frontal", "profile"}
+                and reference_pose in {"frontal", "profile"}
+                and candidate_pose != reference_pose
+            ):
+                pose_or_lighting_varies = True
+            for field in ("lighting_mean", "lighting_std"):
+                candidate_value = detection_quality.get(field)
+                reference_value = existing_quality.get(field)
+                if (
+                    isinstance(candidate_value, (int, float))
+                    and math.isfinite(candidate_value)
+                    and isinstance(reference_value, (int, float))
+                    and math.isfinite(reference_value)
+                    and abs(candidate_value - reference_value) >= 0.12
+                ):
+                    pose_or_lighting_varies = True
+        if max(similarities) >= 0.92:
+            return False, "not_visually_diverse"
+        if not pose_or_lighting_varies:
+            return False, "not_pose_or_lighting_diverse"
+        reference_id = uuid.uuid4().hex
+        encrypted = crypto.encrypt(
+            plaintext, associated_data=f"embedding:{reference_id}".encode()
+        )
+        connection.execute(
+            "INSERT INTO enrollment_images"
+            "(id,person_id,relative_path,sha256,quality,embedding,crop,model_id,"
+            "accepted,reason,created_at,source_detection_id) "
+            "VALUES(?,?,?,?,?,?,NULL,?,1,'human-confirmed detection',?,?)",
+            (
+                reference_id,
+                person_id,
+                f"confirmed-detection/{detection_id}",
+                hashlib.sha256(f"confirmed-detection:{detection_id}".encode()).hexdigest(),
+                json.dumps(
+                    {**detection_quality, "source": "human-confirmed"},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+                encrypted,
+                model_id,
+                created_at,
+                detection_id,
+            ),
+        )
+        return True, "added"
+
+    def get_calibration(self) -> dict:
+        current_pipeline = f"{_PIPELINE_VERSION}:{self._get_model_id()}"
+        with connect(self.config) as connection:
+            row = connection.execute(
+                "SELECT value FROM pipeline_meta WHERE key='face_calibration'"
+            ).fetchone()
+        calibration = None
+        if row is not None:
+            try:
+                parsed = json.loads(row["value"])
+                calibration = parsed if isinstance(parsed, dict) else None
+            except (TypeError, json.JSONDecodeError):
+                calibration = None
+        valid = bool(
+            calibration
+            and calibration.get("valid") is True
+            and calibration.get("model_id") == self._get_model_id()
+            and calibration.get("pipeline_version") == current_pipeline
+        )
+        sample_ok = bool(
+            calibration
+            and calibration.get("validation_count", 0) >= MIN_CALIBRATION_LABELS
+            and calibration.get("positives", 0) >= MIN_CLASS_LABELS
+            and calibration.get("negatives", 0) >= MIN_CLASS_LABELS
+        )
+        thresholds = calibration.get("thresholds") if calibration else None
+        global_thresholds = thresholds.get("global") if isinstance(thresholds, dict) else None
+        global_auto = (
+            global_thresholds.get("auto_accept")
+            if isinstance(global_thresholds, dict) else None
+        )
+        threshold_ok = (
+            isinstance(global_auto, (int, float))
+            and math.isfinite(global_auto)
+            and -1 <= global_auto <= 1
+        )
+        can_enable = valid and sample_ok and threshold_ok
+        if calibration is not None and not can_enable:
+            calibration = {**calibration, "auto_accept_enabled": False}
+        return {
+            "calibration": calibration,
+            "valid_for_current_pipeline": valid,
+            "can_enable_auto_accept": can_enable,
+        }
+
+    def run_calibration(
+        self,
+        *,
+        target_false_match_rate: float,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        model_id = self._get_model_id()
+        pipeline_version = f"{_PIPELINE_VERSION}:{model_id}"
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT r.proposed_person_id,d.match_score,r.status,d.person_id,m.kind,"
+                "p.display_name FROM review r "
+                "JOIN detections d ON d.id=r.detection_id "
+                "JOIN media_files m ON m.id=d.media_id "
+                "JOIN people p ON p.id=r.proposed_person_id "
+                "WHERE r.status IN ('confirmed','rejected','someone_else') "
+                "AND d.model_id=? AND m.pipeline_version=? "
+                "AND p.status='active' AND p.consent_state IN ('consented','lawful_basis') "
+                "AND d.match_score IS NOT NULL ORDER BY r.reviewed_at,d.id",
+                (model_id, pipeline_version),
+            ).fetchall()
+        samples = []
+        for row in rows:
+            if row["status"] == "confirmed" and row["person_id"] == row["proposed_person_id"]:
+                positive = True
+            else:
+                positive = False
+            score = float(row["match_score"])
+            if math.isfinite(score) and -1 <= score <= 1:
+                samples.append({
+                    "person_id": row["proposed_person_id"],
+                    "person_name": row["display_name"],
+                    "kind": row["kind"],
+                    "score": score,
+                    "positive": positive,
+                })
+        pairs = [(sample["score"], sample["positive"]) for sample in samples]
+        try:
+            global_auto = choose_threshold(pairs, target_false_match_rate)
+        except CalibrationInsufficientData as exc:
+            with connect(self.config) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="face_calibration.failed",
+                    request_id=request_id,
+                    details={
+                        "validation_count": exc.total,
+                        "positives": exc.positives,
+                        "negatives": exc.negatives,
+                    },
+                )
+                connection.commit()
+            raise
+
+        by_person_samples: dict[str, list[dict]] = {}
+        by_group_samples: dict[str, list[dict]] = {}
+        person_names: dict[str, str] = {}
+        for sample in samples:
+            by_person_samples.setdefault(sample["person_id"], []).append(sample)
+            by_group_samples.setdefault(sample["kind"], []).append(sample)
+            person_names[sample["person_id"]] = sample["person_name"]
+
+        thresholds_by_person = {}
+        for person_id, person_samples in by_person_samples.items():
+            person_pairs = [(item["score"], item["positive"]) for item in person_samples]
+            positive_scores = [score for score, positive in person_pairs if positive]
+            negative_count = len(person_pairs) - len(positive_scores)
+            auto_threshold = global_auto
+            if len(positive_scores) >= MIN_CLASS_LABELS and negative_count >= MIN_CLASS_LABELS:
+                try:
+                    auto_threshold = choose_threshold(person_pairs, target_false_match_rate)
+                except CalibrationInsufficientData:
+                    auto_threshold = global_auto
+            review_threshold = (
+                min(self.config.same_person_min_similarity, min(positive_scores))
+                if positive_scores else self.config.same_person_min_similarity
+            )
+            thresholds_by_person[person_id] = {
+                "review": review_threshold,
+                "auto_accept": max(review_threshold, auto_threshold),
+            }
+
+        # A single group threshold avoids allowing one high-threshold person to hide
+        # false matches from another person in image/video aggregate metrics.
+        by_group = [
+            {
+                "group": kind,
+                **classification_metrics(
+                    [(item["score"], item["positive"]) for item in grouped],
+                    global_auto,
+                ),
+            }
+            for kind, grouped in sorted(by_group_samples.items())
+        ]
+        by_person = []
+        for person_id, grouped in sorted(by_person_samples.items()):
+            threshold = thresholds_by_person.get(person_id, {}).get(
+                "auto_accept", global_auto
+            )
+            by_person.append({
+                "person_id": person_id,
+                "display_name": person_names[person_id],
+                **classification_metrics(
+                    [(item["score"], item["positive"]) for item in grouped],
+                    threshold,
+                ),
+            })
+        overall = classification_metrics(pairs, global_auto)
+        calibration = {
+            "valid": True,
+            "model_id": model_id,
+            "pipeline_version": pipeline_version,
+            "target_false_match_rate": target_false_match_rate,
+            "validation_count": len(samples),
+            "positives": sum(1 for item in samples if item["positive"]),
+            "negatives": sum(1 for item in samples if not item["positive"]),
+            "auto_accept_enabled": False,
+            "thresholds": {
+                "global": {
+                    "review": self.config.same_person_min_similarity,
+                    "auto_accept": global_auto,
+                },
+                "by_person": thresholds_by_person,
+            },
+            "metrics": {
+                "overall": overall,
+                "by_person": by_person,
+                "by_group": by_group,
+            },
+            "calibrated_at": _utc_now(),
+        }
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('face_calibration',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                (json.dumps(calibration, separators=(",", ":"), sort_keys=True), _utc_now()),
+            )
+            audit(
+                connection,
+                actor_user_id=actor_user_id,
+                action="face_calibration.completed",
+                request_id=request_id,
+                details={
+                    "validation_count": len(samples),
+                    "positives": calibration["positives"],
+                    "negatives": calibration["negatives"],
+                    "target_false_match_rate": target_false_match_rate,
+                    "auto_accept_enabled": False,
+                },
+            )
+            connection.commit()
+        return calibration
+
+    def set_auto_accept(
+        self,
+        *,
+        enabled: bool,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT value FROM pipeline_meta WHERE key='face_calibration'"
+                ).fetchone()
+                if row is None:
+                    raise CalibrationConflict("Run calibration before enabling auto-accept")
+                try:
+                    calibration = json.loads(row["value"])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise CalibrationConflict("Calibration data is invalid") from exc
+                if not isinstance(calibration, dict):
+                    raise CalibrationConflict("Calibration data is invalid")
+                current = (
+                    calibration.get("valid") is True
+                    and calibration.get("model_id") == self._get_model_id()
+                    and calibration.get("pipeline_version")
+                    == f"{_PIPELINE_VERSION}:{self._get_model_id()}"
+                    and calibration.get("validation_count", 0) >= MIN_CALIBRATION_LABELS
+                    and calibration.get("positives", 0) >= MIN_CLASS_LABELS
+                    and calibration.get("negatives", 0) >= MIN_CLASS_LABELS
+                )
+                thresholds = calibration.get("thresholds")
+                global_thresholds = thresholds.get("global") if isinstance(thresholds, dict) else None
+                global_auto = (
+                    global_thresholds.get("auto_accept")
+                    if isinstance(global_thresholds, dict) else None
+                )
+                current = current and (
+                    isinstance(global_auto, (int, float))
+                    and math.isfinite(global_auto)
+                    and -1 <= global_auto <= 1
+                )
+                if enabled and not current:
+                    raise CalibrationConflict(
+                        "Current-pipeline calibration with enough labels is required"
+                    )
+                calibration["auto_accept_enabled"] = enabled
+                connection.execute(
+                    "UPDATE pipeline_meta SET value=?,updated_at=? WHERE key='face_calibration'",
+                    (json.dumps(calibration, separators=(",", ":"), sort_keys=True), _utc_now()),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="face_calibration.auto_accept_changed",
+                    request_id=request_id,
+                    details={"enabled": enabled},
+                )
+                connection.commit()
+            except (CalibrationConflict, sqlite3.Error):
+                connection.rollback()
+                raise
+        return self.get_calibration()
 
     def get_notice(self) -> str:
         with connect(self.config) as connection:

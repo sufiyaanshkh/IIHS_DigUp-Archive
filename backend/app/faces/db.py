@@ -12,7 +12,7 @@ from pathlib import Path
 from app.faces.config import FacesConfig
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _utc_now() -> str:
@@ -55,7 +55,12 @@ def initialize(config: FacesConfig) -> Path:
             ).fetchone()[0]
             if current > SCHEMA_VERSION:
                 raise RuntimeError("Face database was created by a newer application version")
-            migrations = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+            migrations = {
+                1: _SCHEMA_V1,
+                2: _SCHEMA_V2,
+                3: _SCHEMA_V3,
+                4: _SCHEMA_V4,
+            }
             while current < SCHEMA_VERSION:
                 next_version = current + 1
                 script = migrations[next_version]
@@ -246,4 +251,26 @@ CREATE TABLE enrollment_sources (
     relative_path TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+"""
+
+_SCHEMA_V4 = """
+ALTER TABLE enrollment_images ADD COLUMN source_detection_id TEXT;
+CREATE UNIQUE INDEX enrollment_images_source_detection
+    ON enrollment_images(source_detection_id) WHERE source_detection_id IS NOT NULL;
+ALTER TABLE review ADD COLUMN reviewed_by TEXT;
+ALTER TABLE review ADD COLUMN reviewed_at TEXT;
+CREATE INDEX review_status_updated ON review(status, updated_at);
+
+CREATE TABLE face_hard_negatives (
+    id TEXT PRIMARY KEY,
+    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    detection_id TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    model_id TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(person_id, detection_id)
+);
+CREATE INDEX face_hard_negatives_person_created
+    ON face_hard_negatives(person_id, created_at DESC);
 """

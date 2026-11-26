@@ -230,6 +230,25 @@ def _pose(face, threshold: float) -> str:
     return "profile" if abs(nose[0] - midpoint_x) / eye_distance > threshold else "frontal"
 
 
+def _lighting(bgr, bbox: tuple[float, float, float, float]) -> tuple[float, float]:
+    import cv2
+
+    try:
+        x, y, width, height = bbox
+        image_height, image_width = bgr.shape[:2]
+        left = max(0, int(x))
+        top = max(0, int(y))
+        right = min(image_width, int(x + width))
+        bottom = min(image_height, int(y + height))
+        if right <= left or bottom <= top:
+            raise EnrollmentError("Detected face has invalid lighting bounds")
+        gray = cv2.cvtColor(bgr[top:bottom, left:right], cv2.COLOR_BGR2GRAY)
+        mean, deviation = cv2.meanStdDev(gray)
+        return float(mean[0][0] / 255.0), float(deviation[0][0] / 255.0)
+    except cv2.error as exc:
+        raise EnrollmentError("Face lighting metrics could not be calculated") from exc
+
+
 def prepare_enrollment(
     root: Path,
     *,
@@ -397,6 +416,7 @@ def prepare_enrollment(
                     if right > left and bottom > top:
                         sharpness = _sharpness(image[top:bottom, left:right])
                     pose = _pose(face, config.profile_pose_ratio)
+                    lighting_mean, lighting_std = _lighting(image, face.bbox)
                     photo_result["face_size"] = face_size
                     photo_result["pose_estimate"] = pose
                     photo_result["detector_score"] = round(float(face.score), 4)
@@ -435,6 +455,8 @@ def prepare_enrollment(
                         "sharpness": photo_result["sharpness"],
                         "pose_estimate": photo_result["pose_estimate"],
                         "detector_score": photo_result["detector_score"],
+                        "lighting_mean": lighting_mean,
+                        "lighting_std": lighting_std,
                         "reason": reason,
                     },
                     embedding=embedding,

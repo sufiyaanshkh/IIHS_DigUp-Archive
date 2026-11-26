@@ -92,6 +92,54 @@ test("media scan controls use authenticated same-origin no-store requests", asyn
   }
 });
 
+test("review and calibration endpoints authenticate reads and protect writes with CSRF", async () => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url, init });
+    return { ok: true, status: 200, json: async () => ({ detections: [], total: 0 }) };
+  };
+  try {
+    await facesApi.reviewQueue(10, 20);
+    await facesApi.reviewDetection("detection-id", {
+      action: "someone_else",
+      person_id: "person-id",
+      reason: "Synthetic review",
+    });
+    await facesApi.calibration();
+    await facesApi.runCalibration(0.01);
+    await facesApi.setAutoAccept(true);
+    assert.deepEqual(captured.map(({ url }) => url), [
+      "/api/faces/review?limit=10&offset=20",
+      "/api/faces/review/detection-id",
+      "/api/faces/calibration",
+      "/api/faces/calibration",
+      "/api/faces/calibration/auto-accept",
+    ]);
+    assert.equal(captured[0].init.method, undefined);
+    assert.equal(captured[1].init.method, "POST");
+    assert.deepEqual(JSON.parse(captured[1].init.body), {
+      action: "someone_else",
+      person_id: "person-id",
+      reason: "Synthetic review",
+    });
+    assert.equal(captured[2].init.method, undefined);
+    assert.equal(captured[3].init.method, "POST");
+    assert.deepEqual(JSON.parse(captured[3].init.body), { target_false_match_rate: 0.01 });
+    assert.equal(captured[4].init.method, "PUT");
+    assert.deepEqual(JSON.parse(captured[4].init.body), { enabled: true });
+    for (const { init } of captured) {
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+    }
+    for (const { init } of captured.filter(({ init }) => init.method)) {
+      assert.equal(init.headers["X-CSRF-Token"], "token");
+    }
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("review state allows Apply only after a completed preview with a selected person", () => {
   const job = {
     id: "job",

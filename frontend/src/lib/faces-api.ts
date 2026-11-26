@@ -86,6 +86,64 @@ export type FacePersonUpdate = Partial<Pick<
   "display_name" | "status" | "employee_id" | "email" | "consent_state" | "consent_at" | "notice_version"
 >>;
 
+export type FaceReviewItem = {
+  detection_id: string;
+  media_id: string;
+  name: string;
+  kind: "image" | "video";
+  preview_url: string;
+  frame_ms: number | null;
+  bbox: [number, number, number, number];
+  person_id: string;
+  person_name: string;
+};
+
+export type FaceReviewQueue = {
+  detections: FaceReviewItem[];
+  total: number;
+  limit: number;
+  offset: number;
+};
+
+export type FaceCalibrationMetric = {
+  true_positive: number;
+  false_positive: number;
+  true_negative: number;
+  false_negative: number;
+  precision: number;
+  recall: number;
+  false_match_rate: number;
+  positive_count: number;
+  negative_count: number;
+};
+
+export type FaceCalibration = {
+  valid: boolean;
+  model_id: string;
+  pipeline_version: string;
+  target_false_match_rate: number;
+  validation_count: number;
+  positives: number;
+  negatives: number;
+  auto_accept_enabled: boolean;
+  thresholds: {
+    global: { review: number; auto_accept: number };
+    by_person: Record<string, { review: number; auto_accept: number }>;
+  };
+  metrics: {
+    overall: FaceCalibrationMetric;
+    by_person: Array<FaceCalibrationMetric & { person_id: string; display_name: string }>;
+    by_group: Array<FaceCalibrationMetric & { group: string }>;
+  };
+  calibrated_at: string;
+};
+
+export type FaceCalibrationStatus = {
+  calibration: FaceCalibration | null;
+  valid_for_current_pipeline: boolean;
+  can_enable_auto_accept: boolean;
+};
+
 export type EnrollmentEdit = {
   folder: string;
   skip?: boolean;
@@ -199,5 +257,27 @@ export const facesApi = {
   stopScan: () => request<FaceScanStatus>(
     "/api/faces/scan/stop",
     json("POST", {}),
+  ),
+  reviewQueue: (limit = 25, offset = 0) => request<FaceReviewQueue>(
+    `/api/faces/review?limit=${limit}&offset=${offset}`,
+  ),
+  reviewDetection: (
+    detectionId: string,
+    decision: { action: "confirm" | "reject" | "someone_else"; person_id?: string; reason: string },
+  ) => request<{
+    detection_id: string;
+    status: string;
+    reference_added: boolean;
+    reference_reason: string;
+    hard_negative_stored: boolean;
+  }>(`/api/faces/review/${encodeURIComponent(detectionId)}`, json("POST", decision)),
+  calibration: () => request<FaceCalibrationStatus>("/api/faces/calibration"),
+  runCalibration: (target_false_match_rate = 0.01) => request<FaceCalibrationStatus>(
+    "/api/faces/calibration",
+    json("POST", { target_false_match_rate }),
+  ),
+  setAutoAccept: (enabled: boolean) => request<FaceCalibrationStatus>(
+    "/api/faces/calibration/auto-accept",
+    json("PUT", { enabled }),
   ),
 };

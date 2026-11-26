@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -8,22 +9,30 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from app.auth.authorization import AuthenticatedSession, require_csrf, require_roles
 from app.faces.crypto import FaceCryptoError
 from app.faces.db import audit, connect
+from app.faces.calibration import CalibrationInsufficientData
 from app.faces.enrollment import EnrollmentError
 from app.faces.schemas import (
+    AutoAcceptRequest,
+    CalibrationRequest,
     EnrollmentApplyRequest,
     EnrollmentPreviewRequest,
     MediaScanRequest,
     NoticeUpdateRequest,
     PersonDeleteRequest,
     PersonUpdateRequest,
+    ReviewDecisionRequest,
 )
 from app.faces.service import (
+    CalibrationConflict,
     EnrollmentConflict,
     EnrollmentUnavailable,
     FaceService,
+    ReviewConflict,
     ScanConflict,
     ScanUnavailable,
 )
+from app.faces.scanner import ScanSafetyError
+from app.faces.search import attach_current_index_paths
 from app.settings.browser import DirectoryUnavailable
 
 
@@ -82,6 +91,152 @@ def create_router(service: FaceService) -> APIRouter:
         ),
     ) -> dict:
         return service.scan_status()
+
+    @router.get("/review")
+    def review_queue(
+        request: Request,
+        limit: int = 25,
+        offset: int = 0,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> dict:
+        if not 1 <= limit <= 50 or offset < 0:
+            raise HTTPException(status_code=422, detail="Invalid review page")
+        record_read(request, actor, "face_review.queue_viewed")
+        appearances, total = service.list_review_queue(limit=limit, offset=offset)
+        adapter = request.app.state.digup
+        try:
+            current = attach_current_index_paths(adapter.settings, appearances)
+        except (ScanSafetyError, sqlite3.Error) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Review media could not be verified against the current archive",
+            ) from exc
+        detections = []
+        for appearance in current:
+            try:
+                bbox = json.loads(appearance["bbox"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(bbox, list)
+                or len(bbox) != 4
+                or any(not isinstance(value, (int, float)) for value in bbox)
+                or any(not 0 <= value <= 1 for value in bbox)
+            ):
+                continue
+            frame_ms = appearance["frame_ms"]
+            hit = adapter._register_hit(
+                {
+                    "path": str(appearance["path"]),
+                    "kind": appearance["kind"],
+                    "segment": "visual" if appearance["kind"] == "video" else "name",
+                    "loc": frame_ms / 1000 if frame_ms is not None else 0,
+                    "score": 0.0,
+                    "info": {},
+                    "modified": appearance["mtime_ns"] / 1_000_000_000,
+                    "size": appearance["size"],
+                },
+                actor.session_id,
+            )
+            if hit is None:
+                continue
+            detections.append({
+                "detection_id": appearance["detection_id"],
+                "media_id": hit["id"],
+                "name": hit["name"],
+                "kind": hit["engine_kind"],
+                "preview_url": hit["preview_url"],
+                "frame_ms": frame_ms,
+                "bbox": bbox,
+                "person_id": appearance["person_id"],
+                "person_name": appearance["display_name"],
+            })
+        return {"detections": detections, "total": total, "limit": limit, "offset": offset}
+
+    @router.post("/review/{detection_id}")
+    def decide_review(
+        detection_id: str,
+        body: ReviewDecisionRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        try:
+            return service.review_detection(
+                detection_id=detection_id,
+                action=body.action,
+                person_id=body.person_id,
+                reason=body.reason,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReviewConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FaceCryptoError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Stored biometric data could not be safely processed",
+            ) from exc
+
+    @router.get("/calibration")
+    def read_calibration(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+    ) -> dict:
+        record_read(request, actor, "face_calibration.viewed")
+        return service.get_calibration()
+
+    @router.post("/calibration")
+    async def run_calibration(
+        body: CalibrationRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        try:
+            await asyncio.to_thread(
+                service.run_calibration,
+                target_false_match_rate=body.target_false_match_rate,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except CalibrationInsufficientData as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": str(exc),
+                    "validation_count": exc.total,
+                    "positives": exc.positives,
+                    "negatives": exc.negatives,
+                },
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return service.get_calibration()
+
+    @router.put("/calibration/auto-accept")
+    def set_auto_accept(
+        body: AutoAcceptRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        try:
+            return service.set_auto_accept(
+                enabled=body.enabled,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except CalibrationConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.post("/scan", status_code=202)
     async def start_media_scan(
