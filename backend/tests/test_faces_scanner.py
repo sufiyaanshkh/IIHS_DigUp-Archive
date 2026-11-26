@@ -14,6 +14,7 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -36,8 +37,18 @@ _FACE = DetectedFace((24.0, 24.0, 80.0, 80.0), (), 0.99)
 _FFMPEG = shutil.which("ffmpeg")
 
 
-def _run_isolated_scan(config, settings, adapter, control_path, parent_pid, job_id, result_path):
-    set_worker_priority(config)
+def _run_isolated_scan(
+    config, settings, adapter, control_path, parent_pid, job_id, result_path,
+    use_real_priority=False,
+):
+    if use_real_priority:
+        priority_lowered = set_worker_priority(config)
+    else:
+        priority_lowered = set_worker_priority(
+            config,
+            nice_fn=lambda increment: increment,
+            current_priority_fn=lambda: 0,
+        )
     state = scan_index(
         config=config,
         settings=settings,
@@ -45,9 +56,9 @@ def _run_isolated_scan(config, settings, adapter, control_path, parent_pid, job_
         control_path=control_path,
         parent_pid=parent_pid,
         job_id=job_id,
+        priority_lowered=priority_lowered,
     )
-    priority = os.getpriority(os.PRIO_PROCESS, 0) if hasattr(os, "getpriority") else 0
-    result_path.write_text(json.dumps({"state": state, "priority": priority}), encoding="utf-8")
+    result_path.write_text(json.dumps({"state": state}), encoding="utf-8")
 
 
 class FaceScannerTests(unittest.TestCase):
@@ -304,7 +315,7 @@ class FaceScannerTests(unittest.TestCase):
                 "state": "queued", "job_id": "job-2", "done": 0, "total": 0,
             })
 
-    def test_isolated_low_priority_worker_scans_synthetic_media(self) -> None:
+    def test_isolated_worker_scans_synthetic_media_with_injected_priority(self) -> None:
         self._add_indexed_image()
         job_id = "isolated-worker-job"
         _claim_scan(self.config, {
@@ -329,7 +340,55 @@ class FaceScannerTests(unittest.TestCase):
         self.assertEqual(process.exitcode, 0)
         report = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual(report["state"]["state"], "completed")
-        self.assertGreaterEqual(report["priority"], 10)
+        self.assertTrue(report["state"]["priority_lowered"])
+
+    def test_priority_failure_is_best_effort_and_keeps_thread_limits(self) -> None:
+        def denied_nice(increment: int) -> int:
+            raise PermissionError("restricted")
+
+        with patch("cv2.setNumThreads") as set_num_threads:
+            with self.assertLogs("app.faces.scanner", level="WARNING") as logs:
+                lowered = set_worker_priority(
+                    self.config,
+                    nice_fn=denied_nice,
+                    current_priority_fn=lambda: 0,
+                )
+        self.assertFalse(lowered)
+        self.assertEqual(len(logs.records), 1)
+        self.assertNotIn(str(self.root), logs.output[0])
+        self.assertEqual(os.environ["OMP_NUM_THREADS"], str(self.config.max_threads))
+        set_num_threads.assert_called_once_with(self.config.max_threads)
+
+    @unittest.skipUnless(
+        os.getenv("IIHS_RUN_REAL_PRIORITY_TEST") == "1",
+        "set IIHS_RUN_REAL_PRIORITY_TEST=1 outside restricted sandboxes",
+    )
+    def test_real_worker_priority_skips_when_the_os_restricts_nice(self) -> None:
+        self._add_indexed_image()
+        job_id = "real-priority-worker-job"
+        _claim_scan(self.config, {
+            "state": "queued", "job_id": job_id, "parent_pid": os.getpid(),
+            "worker_pid": None, "done": 0, "total": 0,
+        })
+        result_path = self.root / "real-priority-worker-result.json"
+        process = multiprocessing.get_context("spawn").Process(
+            target=_run_isolated_scan,
+            args=(
+                self.config, self.settings, self.adapter, self.control,
+                os.getpid(), job_id, result_path, True,
+            ),
+        )
+        process.start()
+        process.join(timeout=30)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+            self.fail("Synthetic face worker did not stop within the test timeout")
+        self.assertEqual(process.exitcode, 0)
+        report = json.loads(result_path.read_text(encoding="utf-8"))
+        if not report["state"]["priority_lowered"]:
+            self.skipTest("The operating system did not permit lowering worker priority")
+        self.assertEqual(report["state"]["state"], "completed")
 
     def test_worker_waits_while_the_index_owner_is_busy(self) -> None:
         self._add_indexed_image()

@@ -172,7 +172,7 @@ export function PeoplePanel({
 
   const scanState = scanStatus?.state;
   useEffect(() => {
-    if (!["queued", "scanning", "paused"].includes(scanState ?? "")) return;
+    if (!["queued", "scanning", "paused", "stopping"].includes(scanState ?? "")) return;
     let active = true;
     const poll = async () => {
       try {
@@ -280,7 +280,7 @@ export function PeoplePanel({
     }
   }
 
-  const scanRunning = ["queued", "scanning", "paused"].includes(scanState ?? "");
+  const scanRunning = ["queued", "scanning", "paused", "stopping"].includes(scanState ?? "");
   const scanProgress = scanStatus?.total
     ? Math.min(100, 100 * (scanStatus.done / scanStatus.total))
     : 0;
@@ -523,6 +523,7 @@ export function PeoplePanel({
             <p className="text-sm font-medium text-ink">
               {scanStatus.state === "queued" ? "Media scan queued" :
                 scanStatus.state === "scanning" ? "Scanning indexed media" :
+                  scanStatus.state === "stopping" ? "Stopping media scan" :
                   scanStatus.state === "paused" ? "Media scan paused" :
                     scanStatus.state === "completed" ? "Media scan complete" :
                       scanStatus.state === "stopped" ? "Media scan stopped" :
@@ -538,6 +539,8 @@ export function PeoplePanel({
             <p className="mt-1 text-xs text-ink/55">
               {scanStatus.done} of {scanStatus.total} files · {scanStatus.detections} review matches · {scanStatus.errors} errors
             </p>
+            {scanStatus.state === "scanning" && scanStatus.priority_lowered === false
+              && <p className="mt-1 text-xs text-amber-900">Running at normal priority</p>}
             {scanStatus.message && <p role="status" className="mt-1 text-xs text-amber-900">{scanStatus.message}</p>}
           </div>}
         </div>

@@ -28,6 +28,7 @@ export type FaceScanStatus = {
   person_id?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
+  priority_lowered?: boolean;
 };
 
 export type EnrollmentPhoto = {

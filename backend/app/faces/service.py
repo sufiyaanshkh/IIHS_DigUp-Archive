@@ -29,7 +29,7 @@ from app.faces.enrollment import (
     normalize_name,
     prepare_enrollment,
 )
-from app.faces.models import load_manifest
+from app.faces.models import load_manifest, model_paths
 from app.faces.scanner import (
     ScanAlreadyClaimed,
     _claim_scan,
@@ -110,6 +110,7 @@ class FaceService:
         self._jobs: dict[str, _EnrollmentJob] = {}
         self._scan_process: subprocess.Popen | None = None
         self._scan_monitor_task: asyncio.Task | None = None
+        self._resume_task: asyncio.Task | None = None
         self._scan_stop_requested = False
         self._scan_control_path = config.data_dir / "scan-control.json"
         self.worker_state = "idle"
@@ -120,6 +121,25 @@ class FaceService:
         self.database_path = initialize(self.config)
         self.worker_state = _scan_state(self.config).get("state", "idle")
 
+    def start_resume_in_background(self) -> None:
+        if self._resume_task is None or self._resume_task.done():
+            self._resume_task = asyncio.create_task(self._resume_in_background())
+            self._resume_task.add_done_callback(self._log_resume_failure)
+
+    async def _resume_in_background(self) -> None:
+        await self.resume_interrupted_scan()
+
+    @staticmethod
+    def _log_resume_failure(task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            log.error(
+                "Interrupted face scan recovery failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
     async def close(self) -> None:
         jobs = [job for job in self._jobs.values() if job.state in {"queued", "running"}]
         for job in jobs:
@@ -127,6 +147,8 @@ class FaceService:
         tasks = [job.task for job in jobs if job.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=False)
+        if self._resume_task is not None and not self._resume_task.done():
+            await asyncio.gather(self._resume_task, return_exceptions=True)
         if self._scan_process is not None:
             await self.stop_scan(stop_external=False)
         self.worker_state = "idle"
@@ -153,14 +175,32 @@ class FaceService:
 
     async def resume_interrupted_scan(self) -> dict | None:
         state = self._scan_state()
-        if state.get("state") not in {"queued", "scanning"}:
+        resumable = (
+            state.get("state") == "scanning" and not state.get("stop_requested")
+        ) or (
+            state.get("state") == "stopped"
+            and state.get("resume_on_restart") is True
+            and not state.get("stop_requested")
+        ) or (
+            state.get("state") == "paused"
+            and state.get("resume_reason") == "models_missing"
+            and state.get("resume_on_restart") is True
+        )
+        if not resumable:
             return None
         worker_pid = state.get("worker_pid")
         parent_pid = state.get("parent_pid")
-        if self._pid_is_alive(worker_pid) or (
-            worker_pid is None and self._pid_is_alive(parent_pid)
-        ):
+        if self._pid_is_alive(worker_pid) or self._pid_is_alive(parent_pid):
             return None
+        if not all(path.is_file() for path in model_paths(self.config.model_dir)):
+            state.update({
+                "state": "paused",
+                "message": "Pinned face models are not installed; the interrupted scan was not resumed",
+                "resume_on_restart": True,
+                "resume_reason": "models_missing",
+            })
+            _write_scan_state(self.config, state)
+            return state
         try:
             return await self.start_scan(
                 person_id=state.get("person_id"),
@@ -234,13 +274,18 @@ class FaceService:
                 "errors": 0, "message": None, "person_id": person_id,
                 "rescan_all": rescan_all, "started_at": _utc_now(), "finished_at": None,
                 "job_id": job_id, "parent_pid": os.getpid(), "worker_pid": None,
+                "priority_lowered": False, "stop_requested": False,
+                "resume_on_restart": False,
             }
             try:
                 _claim_scan(self.config, state, expected_job_id=expected_job_id)
             except ScanAlreadyClaimed as exc:
                 raise ScanConflict(str(exc)) from exc
             try:
-                self._write_scan_control({"stop": False, "pause": False})
+                self._write_scan_control({
+                    "stop": False, "pause": False,
+                    "stop_requested": False, "resume_on_restart": False,
+                })
             except ScanUnavailable:
                 state.update({
                     "state": "failed",
@@ -359,7 +404,10 @@ class FaceService:
                 busy = owner_state not in {None, "idle", "completed", "failed", "stopped"}
                 if (not self._scan_stop_requested
                         and _read_control(self._scan_control_path).get("stop") is not True):
-                    self._write_scan_control({"stop": False, "pause": busy})
+                    self._write_scan_control({
+                        "stop": False, "pause": busy,
+                        "stop_requested": False, "resume_on_restart": False,
+                    })
                 await asyncio.sleep(0.5)
             return_code = await asyncio.to_thread(process.wait)
             state = self._scan_state()
@@ -394,14 +442,39 @@ class FaceService:
 
     async def stop_scan(self, *, stop_external: bool = True) -> dict:
         process = self._scan_process
+        state = self._scan_state()
+        active = state.get("state") in {"queued", "scanning", "paused", "stopping"}
         if process is None or process.poll() is not None:
-            state = self._scan_state()
-            if (stop_external
-                    and state.get("state") in {"queued", "scanning", "paused"}):
-                self._write_scan_control({"stop": True, "pause": False})
+            if stop_external and active:
+                state.update({
+                    "state": "stopping",
+                    "stop_requested": True,
+                    "resume_on_restart": False,
+                })
+                _write_scan_state(self.config, state)
+                self._write_scan_control({
+                    "stop": True, "pause": False,
+                    "stop_requested": True, "resume_on_restart": False,
+                })
             return self._scan_state()
         self._scan_stop_requested = True
-        self._write_scan_control({"stop": True, "pause": False})
+        if stop_external:
+            state.update({
+                "state": "stopping",
+                "stop_requested": True,
+                "resume_on_restart": False,
+            })
+        else:
+            explicitly_stopped = state.get("stop_requested") is True
+            state["resume_on_restart"] = (
+                state.get("state") == "scanning" and not explicitly_stopped
+            )
+        _write_scan_state(self.config, state)
+        self._write_scan_control({
+            "stop": True, "pause": False,
+            "stop_requested": state.get("stop_requested", False),
+            "resume_on_restart": state.get("resume_on_restart", False),
+        })
         try:
             await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=10)
         except asyncio.TimeoutError:

@@ -42,7 +42,7 @@ def main() -> None:
         excluded_extensions=tuple(args.exclude_ext),
     )
     try:
-        set_worker_priority(config)
+        priority_lowered = set_worker_priority(config)
         adapter = YuNetSFaceAdapter(
             config.model_dir,
             confidence_threshold=config.detector_floor_score,
@@ -67,6 +67,7 @@ def main() -> None:
         job_id=args.job_id,
         person_id=args.person_id,
         rescan_all=args.rescan_all,
+        priority_lowered=priority_lowered,
         pause_requested=lambda: _read_control(control_file).get("pause") is True,
     )
 

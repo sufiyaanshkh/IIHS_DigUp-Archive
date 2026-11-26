@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -41,6 +42,7 @@ _MAX_VIDEO_FRAMES = 500
 _VIDEO_INTERVAL_SECONDS = 5
 _VIDEO_TIMEOUT_SECONDS = 180
 _VIDEO_TIMESTAMP = re.compile(r"n:\s*(\d+).*?pts_time:([0-9.]+)")
+log = logging.getLogger(__name__)
 
 
 class ScanSafetyError(RuntimeError):
@@ -557,6 +559,7 @@ def scan_index(
     job_id: str | None = None,
     person_id: str | None = None,
     rescan_all: bool = False,
+    priority_lowered: bool = False,
     pause_requested: Callable[[], bool] | None = None,
     frame_extractor: Callable[[Path], Iterator[tuple[int | None, bytes]]] | None = None,
 ) -> dict:
@@ -570,6 +573,9 @@ def scan_index(
         "job_id": job_id or previous.get("job_id"),
         "parent_pid": previous.get("parent_pid"),
         "worker_pid": previous.get("worker_pid"),
+        "priority_lowered": priority_lowered,
+        "stop_requested": previous.get("stop_requested", False),
+        "resume_on_restart": previous.get("resume_on_restart", False),
     }
     _write_scan_state(config, state)
     try:
@@ -624,6 +630,12 @@ def scan_index(
     except ScanStopped:
         state["state"] = "stopped"
         state["message"] = "Media scan stopped; completed files are retained"
+        control = _read_control(control_path)
+        if control.get("stop") is True:
+            state["stop_requested"] = control.get("stop_requested", True) is True
+            state["resume_on_restart"] = control.get("resume_on_restart") is True
+        elif os.getppid() != parent_pid:
+            state["resume_on_restart"] = True
     except ScanSafetyError as exc:
         state["state"] = "paused"
         state["message"] = str(exc)
@@ -639,19 +651,44 @@ def scan_index(
     return state
 
 
-def set_worker_priority(config: FacesConfig) -> None:
+def set_worker_priority(
+    config: FacesConfig,
+    *,
+    nice_fn: Callable[[int], int] | None = None,
+    current_priority_fn: Callable[[], int] | None = None,
+) -> bool:
     for name in (
         "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
         "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
     ):
         os.environ[name] = str(config.max_threads)
-    if hasattr(os, "nice") and hasattr(os, "getpriority"):
-        current_priority = os.getpriority(os.PRIO_PROCESS, 0)
-        increment = min(config.worker_nice, max(0, 19 - current_priority))
-        if increment:
-            os.nice(increment)
+    if config.worker_nice == 0:
+        priority_lowered = False
+    else:
+        nice = nice_fn or getattr(os, "nice", None)
+        current_priority = current_priority_fn
+        if current_priority is None and hasattr(os, "getpriority"):
+            current_priority = lambda: os.getpriority(os.PRIO_PROCESS, 0)
+        priority_lowered = False
+        if nice is None or current_priority is None:
+            log.warning(
+                "Face media worker could not lower process priority; thread limits remain active"
+            )
+        else:
+            try:
+                increment = min(
+                    config.worker_nice, max(0, 19 - current_priority())
+                )
+                if increment:
+                    nice(increment)
+                    priority_lowered = True
+            except OSError:
+                log.warning(
+                    "Face media worker could not lower process priority; thread limits remain active"
+                )
     try:
         import cv2
         cv2.setNumThreads(config.max_threads)
     except ImportError:
-        return
+        return priority_lowered
+    return priority_lowered

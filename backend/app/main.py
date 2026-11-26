@@ -80,7 +80,7 @@ def create_app(
             migrate(db_path)
             if face_service is not None:
                 face_service.initialize()
-                await face_service.resume_interrupted_scan()
+                face_service.start_resume_in_background()
             yield
         finally:
             if face_service is not None:
