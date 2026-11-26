@@ -90,6 +90,12 @@ def _verified_directory(path: Path) -> Path:
         raise ScanSafetyError("A configured source is unavailable or unreadable") from exc
 
 
+def source_root_id(root: Path) -> str:
+    metadata = root.stat()
+    identity = f"{os.path.normcase(str(root))}\0{metadata.st_dev}\0{metadata.st_ino}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+
+
 def _read_only_index(index_path: Path) -> sqlite3.Connection:
     if index_path.is_symlink() or not index_path.is_file():
         raise ScanSafetyError("The DigUp index is unavailable or has an uncertain identity")
@@ -194,13 +200,9 @@ def enumerate_indexed_media(settings: EngineSettings) -> list[IndexedMedia]:
                     or abs(metadata.st_mtime_ns - indexed_mtime_ns) > 1_000_000):
                 raise ScanSafetyError("Indexed media changed since DigUp indexed it; scanning is paused")
             try:
-                root_metadata = root.stat()
+                root_id = source_root_id(root)
             except OSError as exc:
                 raise ScanSafetyError("A configured source changed during scanning") from exc
-            identity = (
-                f"{os.path.normcase(str(root))}\0{root_metadata.st_dev}\0{root_metadata.st_ino}"
-            )
-            root_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
             candidates.append(IndexedMedia(
                 root=root,
                 root_id=root_id,

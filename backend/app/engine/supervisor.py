@@ -465,9 +465,9 @@ class DigUpAdapter:
 
     async def search(self, query: str, kinds: list[str] | None, mode: str, limit: int,
                      *, session_id: str, code: bool = False, prefix_last: bool = False) -> dict[str, Any]:
-        response = await self.search_process.request(
-            "search", q=query, kinds=kinds, limit=limit, meaning=(mode == "hybrid"),
-            prefix_last=prefix_last, code=code
+        response = await self.search_candidates(
+            query, kinds, mode, limit, session_id=session_id,
+            code=code, prefix_last=prefix_last,
         )
         hits = []
         strong = 0
@@ -481,6 +481,22 @@ class DigUpAdapter:
         return {"query": query, "mode": mode, "meaning": response.get("meaning", False),
                 "strong": strong, "timings_ms": response.get("ms", {}),
                 "warning": response.get("warning"), "total": len(hits), "hits": hits}
+
+    async def search_candidates(
+        self,
+        query: str,
+        kinds: list[str] | None,
+        mode: str,
+        limit: int,
+        *,
+        session_id: str,
+        code: bool = False,
+        prefix_last: bool = False,
+    ) -> dict[str, Any]:
+        return await self.search_process.request(
+            "search", q=query, kinds=kinds, limit=limit, meaning=(mode == "hybrid"),
+            prefix_last=prefix_last, code=code
+        )
 
     def _register_hit(self, hit: dict[str, Any], session_id: str, *, code: bool = False,
                       root_hint: Path | None = None, archive: bool = False) -> dict[str, Any] | None:

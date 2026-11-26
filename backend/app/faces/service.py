@@ -173,6 +173,49 @@ class FaceService:
             raise RuntimeError("Face service has not been initialized")
         return self._scan_state()
 
+    def audit_person_search(
+        self,
+        *,
+        actor_user_id: str,
+        request_id: str | None,
+        people_ids: list[str],
+        people_mode: str,
+        exclude_people: list[str],
+    ) -> None:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN")
+            try:
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="person_search",
+                    request_id=request_id,
+                    details={
+                        "people": people_ids,
+                        "people_mode": people_mode,
+                        "exclude_people": exclude_people,
+                    },
+                )
+                connection.commit()
+            except sqlite3.Error:
+                connection.rollback()
+                raise
+
+    def audit_media_faces_view(self, *, actor_user_id: str, request_id: str | None) -> None:
+        with connect(self.config) as connection:
+            connection.execute("BEGIN")
+            try:
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="media_faces.viewed",
+                    request_id=request_id,
+                )
+                connection.commit()
+            except sqlite3.Error:
+                connection.rollback()
+                raise
+
     async def resume_interrupted_scan(self) -> dict | None:
         state = self._scan_state()
         resumable = (

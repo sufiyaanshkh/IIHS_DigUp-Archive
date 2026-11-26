@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 DigUpKind = Literal["screenshot", "image", "pdf", "doc", "audio", "video"]
@@ -10,20 +10,40 @@ SearchHitKind = Literal["screenshot", "image", "pdf", "doc", "audio", "video", "
 
 
 class SearchRequest(BaseModel):
-    query: str = Field(min_length=1, max_length=500)
+    query: str = Field(default="", max_length=500)
     mode: Literal["keyword", "hybrid"] = "hybrid"
     scope: Literal["archive", "code"] = "archive"
     kinds: list[DigUpKind] | None = None
     limit: int = Field(default=20, ge=1, le=100)
     prefix_last: StrictBool = Field(default=False, description="Match the last query word as a prefix.")
+    people: list[str] = Field(default_factory=list, max_length=10)
+    people_mode: Literal["all", "any"] = "all"
+    exclude_people: list[str] = Field(default_factory=list, max_length=10)
+    offset: int = Field(default=0, ge=0, le=10_000_000)
 
-    @field_validator("query")
-    @classmethod
-    def query_must_contain_text(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
+    @model_validator(mode="after")
+    def search_query_or_people_filter_required(self) -> SearchRequest:
+        self.query = self.query.strip()
+        if not self.query and not (self.people or self.exclude_people):
             raise ValueError("Search query cannot be blank")
-        return value
+        if len(set(self.people)) != len(self.people):
+            raise ValueError("people cannot contain duplicate ids")
+        if len(set(self.exclude_people)) != len(self.exclude_people):
+            raise ValueError("exclude_people cannot contain duplicate ids")
+        if set(self.people) & set(self.exclude_people):
+            raise ValueError("A person cannot be both included and excluded")
+        return self
+
+
+class PersonSearchLabel(BaseModel):
+    id: str
+    name: str
+
+
+class PersonSearchFacet(BaseModel):
+    id: str
+    name: str
+    count: int
 
 
 class SearchHit(BaseModel):
@@ -45,6 +65,9 @@ class SearchHit(BaseModel):
     preview_url: str | None
     download_url: str
     reason: str
+    people: list[PersonSearchLabel] | None = None
+    match_band: Literal["auto", "confirmed"] | None = None
+    frame_ms: int | None = None
 
 
 class SearchResponse(BaseModel):
@@ -56,6 +79,9 @@ class SearchResponse(BaseModel):
     warning: str | None = None
     total: int
     hits: list[SearchHit]
+    people_facets: list[PersonSearchFacet] | None = None
+    widened_to: int | None = None
+    limited_to_top: bool | None = None
 
 
 class ArchiveSource(BaseModel):

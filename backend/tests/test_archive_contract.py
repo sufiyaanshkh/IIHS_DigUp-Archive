@@ -72,6 +72,7 @@ class ArchiveContractTests(unittest.TestCase):
             "/api/indexing/stop": {"post"},
             "/api/indexing/backfill": {"post"},
             "/api/media/{handle}": {"get"},
+            "/api/media/{handle}/faces": {"get"},
             "/api/media/{handle}/image-metadata": {"get"},
             "/api/media/{handle}/checksum": {"get"},
             "/api/media/{handle}/preview": {"get"},
@@ -136,7 +137,7 @@ class ArchiveContractTests(unittest.TestCase):
             start = frontend_types.index(f"export type {type_name} = {{")
             end = frontend_types.index("};", start)
             block = frontend_types[start:end]
-            return {line.strip().split(":", 1)[0] for line in block.splitlines()
+            return {line.strip().split(":", 1)[0].removesuffix("?") for line in block.splitlines()
                     if ":" in line and not line.lstrip().startswith("//")}
 
         frontend_hit_fields = declared_fields("SearchHit")

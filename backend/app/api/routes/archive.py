@@ -6,6 +6,7 @@ import mimetypes
 import os
 import stat
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from urllib.parse import quote
 from pathlib import Path
@@ -17,6 +18,16 @@ from fastapi.responses import FileResponse
 
 from app.auth.authorization import AuthenticatedSession, current_session, require_csrf, require_roles
 from app.auth.action_audit import audit_action
+from app.auth.local import check_rate_limit
+from app.faces.scanner import ScanSafetyError, source_root_id
+from app.faces.search import (
+    PeopleSearchUnavailable,
+    attach_current_index_paths,
+    candidate_key_from_hit,
+    faces_for_media,
+    search_appearances,
+    verified_search_roots,
+)
 from app.services.image_metadata import (
     MetadataExtractionFailed,
     MetadataToolUnavailable,
@@ -103,13 +114,23 @@ async def engine_reload(
         raise HTTPException(status_code=503, detail="DigUp could not reload search") from exc
 
 
-@router.post("/search", response_model=SearchResponse)
+@router.post(
+    "/search",
+    response_model=SearchResponse,
+    response_model_exclude_unset=True,
+)
 async def search(body: SearchRequest, request: Request,
                  session: AuthenticatedSession = Depends(current_session)):
     if body.scope == "code" and session.role not in ("SUPER_ADMIN", "ADMIN", "ARCHIVE_OPERATOR"):
         raise HTTPException(status_code=403, detail="You are not allowed to search code")
     if body.scope == "code" and body.kinds:
         raise HTTPException(status_code=422, detail="File kind filters are not supported for code search")
+    if body.people or body.exclude_people:
+        if body.scope != "archive":
+            raise HTTPException(status_code=422, detail="Person filters are only available for archive search")
+        if session.role not in ("SUPER_ADMIN", "ADMIN", "REVIEWER"):
+            raise HTTPException(status_code=403, detail="You are not allowed to search by person")
+        return await _person_search(body, request, session)
     try:
         return await _adapter(request).search(body.query.strip(), body.kinds, body.mode, body.limit,
                                               session_id=session.session_id, code=body.scope == "code",
@@ -120,6 +141,214 @@ async def search(body: SearchRequest, request: Request,
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="DigUp could not process this search") from exc
+
+
+async def _person_search(body: SearchRequest, request: Request, session: AuthenticatedSession) -> dict:
+    audit_action(request, session, "faces.person_search")
+    if not check_rate_limit(
+        request.state.auth_db, "faces_person_search", session.session_id
+    ):
+        raise HTTPException(status_code=429, detail="Too many person searches; try again later")
+
+    adapter = _adapter(request)
+    face_service = getattr(request.app.state, "faces", None)
+    if face_service is None:
+        return await _text_search_without_people(
+            body, adapter, session, "People filtering is unavailable; showing text-only results."
+        )
+    try:
+        face_service.audit_person_search(
+            actor_user_id=session.user_id,
+            request_id=getattr(request.state, "request_id", None),
+            people_ids=body.people,
+            people_mode=body.people_mode,
+            exclude_people=body.exclude_people,
+        )
+        if not body.query:
+            return _person_gallery(body, adapter, face_service, session)
+        return await _text_person_search(body, adapter, face_service, session)
+    except PeopleSearchUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ScanSafetyError, OSError, sqlite3.Error) as exc:
+        fallback = await _text_search_without_people(
+            body, adapter, session,
+            "People filtering is unavailable; showing text-only results."
+            if body.query else "People results are unavailable.",
+        )
+        return fallback
+
+
+async def _text_search_without_people(
+    body: SearchRequest,
+    adapter,
+    session: AuthenticatedSession,
+    notice: str,
+) -> dict:
+    if not body.query:
+        return {
+            "query": "",
+            "mode": body.mode,
+            "meaning": False,
+            "strong": 0,
+            "timings_ms": {},
+            "warning": notice,
+            "total": 0,
+            "hits": [],
+        }
+    try:
+        response = await adapter.search(
+            body.query, body.kinds, body.mode, body.limit,
+            session_id=session.session_id, prefix_last=body.prefix_last,
+        )
+    except DigUpTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except DigUpUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="DigUp could not process this search") from exc
+    previous_warning = response.get("warning")
+    response["warning"] = f"{previous_warning}; {notice}" if previous_warning else notice
+    return response
+
+
+async def _text_person_search(
+    body: SearchRequest,
+    adapter,
+    face_service,
+    session: AuthenticatedSession,
+) -> dict:
+    try:
+        roots = verified_search_roots(adapter.settings)
+        for search_limit in (120, 500, 2000):
+            raw = await adapter.search_candidates(
+                body.query, body.kinds, body.mode, search_limit,
+                session_id=session.session_id, prefix_last=body.prefix_last,
+            )
+            hit_keys = [
+                candidate_key_from_hit(hit, roots)
+                for hit in raw.get("hits", [])
+            ]
+            appearances, total = search_appearances(
+                face_service.config,
+                people_ids=tuple(body.people),
+                people_mode=body.people_mode,
+                exclude_people=tuple(body.exclude_people),
+                limit=2000,
+                candidate_keys=tuple(key for key in hit_keys if key is not None),
+            )
+            by_key = {
+                (item["root_id"], item["relative_path"], item["size"], item["mtime_ns"]): item
+                for item in appearances
+            }
+            hits = []
+            strong = 0
+            facets: Counter[tuple[str, str]] = Counter()
+            for index, (raw_hit, key) in enumerate(zip(raw.get("hits", []), hit_keys)):
+                if key is None:
+                    continue
+                appearance = by_key.get(key)
+                if appearance is None:
+                    continue
+                safe = adapter._register_hit(raw_hit, session.session_id)
+                if safe is None:
+                    continue
+                safe["people"] = appearance["people"]
+                safe["match_band"] = appearance["match_band"]
+                safe["frame_ms"] = appearance["frame_ms"]
+                hits.append(safe)
+                if index < raw.get("strong", 0):
+                    strong += 1
+                for person in appearance["people"]:
+                    facets[(person["id"], person["name"])] += 1
+                if len(hits) >= body.limit:
+                    break
+            response_total = total
+            if len(hits) >= body.limit or search_limit == 2000:
+                return {
+                    "query": body.query,
+                    "mode": body.mode,
+                    "meaning": raw.get("meaning", False),
+                    "strong": strong,
+                    "timings_ms": raw.get("ms", {}),
+                    "warning": raw.get("warning"),
+                    "total": response_total,
+                    "hits": hits,
+                    "people_facets": [
+                        {"id": person_id, "name": name, "count": count}
+                        for (person_id, name), count in facets.items()
+                    ],
+                    "widened_to": search_limit,
+                    "limited_to_top": True,
+                }
+    except PeopleSearchUnavailable:
+        raise
+    except DigUpTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except DigUpUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="DigUp could not process this search") from exc
+    except (ScanSafetyError, OSError, sqlite3.Error):
+        return await _text_search_without_people(
+            body, adapter, session,
+            "People filtering is unavailable; showing text-only results.",
+        )
+    raise RuntimeError("Person-aware search did not return a result")
+
+
+def _person_gallery(
+    body: SearchRequest,
+    adapter,
+    face_service,
+    session: AuthenticatedSession,
+) -> dict:
+    appearances, total = search_appearances(
+        face_service.config,
+        people_ids=tuple(body.people),
+        people_mode=body.people_mode,
+        exclude_people=tuple(body.exclude_people),
+        limit=body.limit,
+        offset=body.offset,
+    )
+    current = attach_current_index_paths(adapter.settings, appearances)
+    hits = []
+    facets: Counter[tuple[str, str]] = Counter()
+    for appearance in current:
+        frame_ms = appearance["frame_ms"]
+        raw_hit = {
+            "path": str(appearance["path"]),
+            "kind": appearance["kind"],
+            "segment": "visual" if appearance["kind"] == "video" else "name",
+            "loc": frame_ms / 1000 if frame_ms is not None else 0,
+            "score": 0.0,
+            "excerpt": None,
+            "info": {},
+            "modified": appearance["mtime_ns"] / 1_000_000_000,
+            "size": appearance["size"],
+        }
+        safe = adapter._register_hit(raw_hit, session.session_id)
+        if safe is None:
+            continue
+        safe["people"] = appearance["people"]
+        safe["match_band"] = appearance["match_band"]
+        safe["frame_ms"] = frame_ms
+        hits.append(safe)
+        for person in appearance["people"]:
+            facets[(person["id"], person["name"])] += 1
+    return {
+        "query": "",
+        "mode": body.mode,
+        "meaning": False,
+        "strong": len(hits),
+        "timings_ms": {},
+        "warning": None,
+        "total": total,
+        "hits": hits,
+        "people_facets": [
+            {"id": person_id, "name": name, "count": count}
+            for (person_id, name), count in facets.items()
+        ],
+    }
 
 
 @router.get("/archive", response_model=ArchiveListing)
@@ -432,6 +661,47 @@ def media_metadata(handle: str, request: Request, response: Response,
         "source_relative_path": source_relative_path,
         "current_size": current_size,
     }
+
+
+@router.get("/media/{handle}/faces")
+def media_faces(
+    handle: str,
+    request: Request,
+    response: Response,
+    session: AuthenticatedSession = Depends(
+        require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+    ),
+):
+    audit_action(request, session, "faces.media_faces_viewed")
+    response.headers["Cache-Control"] = "private, no-store"
+    face_service = getattr(request.app.state, "faces", None)
+    if face_service is None:
+        return {"faces": [], "warning": "People matches are unavailable."}
+    try:
+        reference = _authorized_media(request, handle, session)
+        if reference.hit.get("kind") not in {"image", "screenshot", "video"}:
+            return {"faces": []}
+        metadata = reference.path.stat()
+        relative_path = reference.path.relative_to(reference.root).as_posix()
+        face_service.audit_media_faces_view(
+            actor_user_id=session.user_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return {
+            "faces": faces_for_media(
+                face_service.config,
+                root_id=source_root_id(reference.root),
+                relative_path=relative_path,
+                size=metadata.st_size,
+                mtime_ns=metadata.st_mtime_ns,
+            )
+        }
+    except MediaNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MediaForbidden as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
 
 
 @router.get("/media/{handle}/image-metadata", response_model=PhotographyMetadata)

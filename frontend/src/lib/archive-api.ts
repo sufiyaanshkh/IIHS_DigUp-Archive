@@ -1,4 +1,4 @@
-import type { ArchiveListing, EnginePrewarm, EngineReload, EngineStatus, ImageMetadata, IndexingStatus, MediaMetadata, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
+import type { ArchiveListing, EnginePrewarm, EngineReload, EngineStatus, ImageMetadata, IndexingStatus, MediaMetadata, PersonSearchFilters, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
 import { authApi } from "@/lib/auth-api";
 
 async function request<T>(path: string, init?: RequestInit, csrf = false): Promise<T> {
@@ -37,12 +37,24 @@ export const archiveApi = {
   engineStatus: () => request<EngineStatus>("/api/engine/status"),
   prewarm: () => request<EnginePrewarm>("/api/engine/prewarm", { method: "POST" }, true),
   reloadSearch: () => request<EngineReload>("/api/engine/reload", { method: "POST" }, true),
-  search: (query: string, mode: SearchMode, scope: SearchScope = "archive", kinds: SearchKind[] | null = null, limit = 100, prefixLast = false, signal?: AbortSignal) => request<SearchResponse>("/api/search", {
-    method: "POST",
-    signal,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, mode, scope, kinds, limit, prefix_last: prefixLast }),
-  }),
+  search: (
+    query: string,
+    mode: SearchMode,
+    scope: SearchScope = "archive",
+    kinds: SearchKind[] | null = null,
+    limit = 100,
+    prefixLast = false,
+    signal?: AbortSignal,
+    personFilters?: PersonSearchFilters,
+  ) => {
+    const body = { query, mode, scope, kinds, limit, prefix_last: prefixLast };
+    return request<SearchResponse>("/api/search", {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(personFilters ? { ...body, ...personFilters } : body),
+    });
+  },
   indexingStatus: () => request<IndexingStatus>("/api/indexing/status"),
   startIndexing: () => request<IndexingStatus>("/api/indexing/sync", { method: "POST" }, true),
   stopIndexing: () => request<IndexingStatus>("/api/indexing/stop", { method: "POST" }, true),

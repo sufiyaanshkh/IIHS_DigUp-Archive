@@ -3,6 +3,12 @@ export type SearchKind = Exclude<DigUpKind, "code">;
 export type SearchMode = "keyword" | "hybrid";
 export type SearchScope = "archive" | "code";
 export type ResultKind = "image" | "document" | "video" | "audio" | "screenshot" | "code";
+export type PersonSearchFilters = {
+  people?: string[];
+  people_mode?: "all" | "any";
+  exclude_people?: string[];
+  offset?: number;
+};
 
 export type SearchHit = {
   id: string;
@@ -23,6 +29,9 @@ export type SearchHit = {
   preview_url: string | null;
   download_url: string;
   reason: string;
+  people?: Array<{ id: string; name: string }>;
+  match_band?: "auto" | "confirmed" | null;
+  frame_ms?: number | null;
 };
 
 export type SearchResponse = {
@@ -34,6 +43,9 @@ export type SearchResponse = {
   warning: string | null;
   total: number;
   hits: SearchHit[];
+  people_facets?: Array<{ id: string; name: string; count: number }>;
+  widened_to?: number;
+  limited_to_top?: boolean;
 };
 
 export type ArchiveResult = SearchHit & { details: string };

@@ -46,6 +46,42 @@ test("search sends the selected kinds, mode, scope and result limit", async () =
   }
 });
 
+test("person-aware search sends filters only when supplied", async () => {
+  const { archiveApi } = loadSource("src/lib/archive-api.ts", { "@/lib/auth-api": { authApi: {} } });
+  const originalFetch = global.fetch;
+  const payloads = [];
+  global.fetch = async (_url, init) => {
+    payloads.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ hits: [] }) };
+  };
+  try {
+    await archiveApi.search("meeting", "hybrid", "archive", null, 20, false, undefined, {
+      people: ["person-1", "person-2"],
+      people_mode: "all",
+      exclude_people: ["person-3"],
+    });
+    await archiveApi.search("", "hybrid", "archive", null, 20, false, undefined, {
+      people: ["person-1"],
+      offset: 20,
+    });
+    assert.deepEqual(payloads[0], {
+      query: "meeting",
+      mode: "hybrid",
+      scope: "archive",
+      kinds: null,
+      limit: 20,
+      prefix_last: false,
+      people: ["person-1", "person-2"],
+      people_mode: "all",
+      exclude_people: ["person-3"],
+    });
+    assert.deepEqual(payloads[1].people, ["person-1"]);
+    assert.equal(payloads[1].offset, 20);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("engine controls send authenticated CSRF-protected requests", async () => {
   const { archiveApi } = loadSource("src/lib/archive-api.ts", {
     "@/lib/auth-api": { authApi: { csrfHeaders: async () => ({ "x-csrf-token": "test-token" }) } },
