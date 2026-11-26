@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from threading import Event
 
@@ -128,6 +128,11 @@ class FaceService:
         self._scan_process: subprocess.Popen | None = None
         self._scan_monitor_task: asyncio.Task | None = None
         self._resume_task: asyncio.Task | None = None
+        self._retention_task: asyncio.Task | None = None
+        self._retention_paused = False
+        self._retention_error: str | None = None
+        self._kill_switching = False
+        self._kill_switch_complete = False
         self._scan_stop_requested = False
         self._scan_control_path = config.data_dir / "scan-control.json"
         self.worker_state = "idle"
@@ -139,9 +144,28 @@ class FaceService:
         self.worker_state = _scan_state(self.config).get("state", "idle")
 
     def start_resume_in_background(self) -> None:
-        if self._resume_task is None or self._resume_task.done():
+        if self.is_enabled() and (self._resume_task is None or self._resume_task.done()):
             self._resume_task = asyncio.create_task(self._resume_in_background())
             self._resume_task.add_done_callback(self._log_resume_failure)
+
+    def start_retention_purge_in_background(self) -> None:
+        if self.is_enabled() and (self._retention_task is None or self._retention_task.done()):
+            self._retention_task = asyncio.create_task(self._retention_loop())
+
+    async def _retention_loop(self) -> None:
+        while True:
+            try:
+                if not self._retention_paused and self.is_enabled():
+                    await asyncio.to_thread(
+                        self.run_retention_purge,
+                        actor_user_id="system:face-retention",
+                        request_id=None,
+                    )
+                    self._retention_error = None
+            except (OSError, sqlite3.Error, ValueError):
+                self._retention_error = "Scheduled retention purge failed"
+                log.error("Scheduled face retention purge failed")
+            await asyncio.sleep(24 * 60 * 60)
 
     async def _resume_in_background(self) -> None:
         await self.resume_interrupted_scan()
@@ -166,21 +190,318 @@ class FaceService:
             await asyncio.gather(*tasks, return_exceptions=False)
         if self._resume_task is not None and not self._resume_task.done():
             await asyncio.gather(self._resume_task, return_exceptions=True)
+        if self._retention_task is not None and not self._retention_task.done():
+            self._retention_task.cancel()
+            await asyncio.gather(self._retention_task, return_exceptions=True)
         if self._scan_process is not None:
             await self.stop_scan(stop_external=False)
         self.worker_state = "idle"
+
+    def is_enabled(self) -> bool:
+        if self._kill_switching:
+            return False
+        if self.database_path is None:
+            return True
+        with connect(self.config) as connection:
+            row = connection.execute(
+                "SELECT value FROM pipeline_meta WHERE key='face_kill_switch'"
+            ).fetchone()
+        return row is None or row["value"] != "true"
+
+    def _require_enabled_in_transaction(self, connection: sqlite3.Connection) -> None:
+        if self._kill_switching:
+            raise EnrollmentUnavailable("Face indexing is disabled")
+        row = connection.execute(
+            "SELECT value FROM pipeline_meta WHERE key='face_kill_switch'"
+        ).fetchone()
+        if row is not None and row["value"] == "true":
+            raise EnrollmentUnavailable("Face indexing is disabled")
 
     def status(self) -> dict:
         if self.database_path is None:
             raise RuntimeError("Face service has not been initialized")
         scan = self._scan_state()
         return {
-            "enabled": True,
+            "enabled": self.is_enabled(),
             "model_id": self.model_id,
             "counts": status_counts(self.config),
             "worker_state": scan.get("state", self.worker_state),
             "scan": scan,
         }
+
+    def list_audit_events(self, *, limit: int, offset: int) -> tuple[list[dict], int]:
+        with connect(self.config) as connection:
+            total = connection.execute("SELECT COUNT(*) FROM face_audit").fetchone()[0]
+            rows = connection.execute(
+                "SELECT actor_user_id,action,target_person_id,request_id,created_at "
+                "FROM face_audit ORDER BY id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], total
+
+    def get_retention_policy(self) -> dict:
+        with connect(self.config) as connection:
+            policy_row = connection.execute(
+                "SELECT value FROM pipeline_meta WHERE key='retention_policy'"
+            ).fetchone()
+            last_run_row = connection.execute(
+                "SELECT value FROM pipeline_meta WHERE key='retention_last_run'"
+            ).fetchone()
+        policy = {"former_employee_days": None, "review_detection_days": None}
+        if policy_row is not None:
+            try:
+                stored = json.loads(policy_row["value"])
+            except (TypeError, json.JSONDecodeError):
+                raise ValueError("Stored face retention policy is invalid")
+            if not isinstance(stored, dict):
+                raise ValueError("Stored face retention policy is invalid")
+            for key in policy:
+                value = stored.get(key)
+                if value is not None and (
+                    type(value) is not int or not 1 <= value <= 3650
+                ):
+                    raise ValueError("Stored face retention policy is invalid")
+                policy[key] = value
+        last_run = None
+        if last_run_row is not None:
+            try:
+                value = json.loads(last_run_row["value"])
+            except (TypeError, json.JSONDecodeError):
+                raise ValueError("Stored face retention status is invalid")
+            if not isinstance(value, dict):
+                raise ValueError("Stored face retention status is invalid")
+            last_run = value
+        return {
+            **policy,
+            "last_run": last_run,
+            "last_error": self._retention_error,
+        }
+
+    def set_retention_policy(
+        self,
+        *,
+        former_employee_days: int | None,
+        review_detection_days: int | None,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        for value in (former_employee_days, review_detection_days):
+            if value is not None and not 1 <= value <= 3650:
+                raise ValueError("Retention days must be between 1 and 3650")
+        policy = {
+            "former_employee_days": former_employee_days,
+            "review_detection_days": review_detection_days,
+        }
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('retention_policy',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (json.dumps(policy, separators=(",", ":"), sort_keys=True), _utc_now()),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="face_retention.policy_updated",
+                    request_id=request_id,
+                    details=policy,
+                )
+                connection.commit()
+            except (sqlite3.Error, ValueError):
+                connection.rollback()
+                raise
+        return self.get_retention_policy()
+
+    def run_retention_purge(
+        self,
+        *,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        policy = self.get_retention_policy()
+        former_days = policy["former_employee_days"]
+        review_days = policy["review_detection_days"]
+        if former_days is None and review_days is None:
+            return {"former_people_purged": 0, "review_detections_purged": 0}
+        if not self.is_enabled():
+            return {"former_people_purged": 0, "review_detections_purged": 0}
+        now = datetime.now(timezone.utc)
+        former_cutoff = (
+            (now - timedelta(days=former_days)).isoformat() if former_days is not None else None
+        )
+        review_cutoff = (
+            (now - timedelta(days=review_days)).isoformat() if review_days is not None else None
+        )
+        former_purged = 0
+        review_purged = 0
+        with connect(self.config) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if former_cutoff is not None:
+                    people = connection.execute(
+                        "SELECT id FROM people WHERE status='former' AND former_at IS NOT NULL "
+                        "AND former_at<=? ORDER BY former_at,id",
+                        (former_cutoff,),
+                    ).fetchall()
+                    for person in people:
+                        connection.execute("DELETE FROM people WHERE id=?", (person["id"],))
+                        audit(
+                            connection,
+                            actor_user_id=actor_user_id,
+                            action="face_retention.former_person_purged",
+                            request_id=request_id,
+                            target_person_id=person["id"],
+                            details={"retention_days": former_days},
+                        )
+                        former_purged += 1
+                if review_cutoff is not None:
+                    detections = connection.execute(
+                        "SELECT d.id,d.person_id FROM detections d "
+                        "WHERE d.status='review' AND d.created_at<=? ORDER BY d.created_at,d.id",
+                        (review_cutoff,),
+                    ).fetchall()
+                    for detection in detections:
+                        connection.execute(
+                            "DELETE FROM detections WHERE id=?", (detection["id"],)
+                        )
+                        audit(
+                            connection,
+                            actor_user_id=actor_user_id,
+                            action="face_retention.review_detection_purged",
+                            request_id=request_id,
+                            target_person_id=detection["person_id"],
+                            details={"detection_id": detection["id"], "retention_days": review_days},
+                        )
+                        review_purged += 1
+                result = {
+                    "former_people_purged": former_purged,
+                    "review_detections_purged": review_purged,
+                    "completed_at": _utc_now(),
+                }
+                connection.execute(
+                    "INSERT INTO pipeline_meta(key,value,updated_at) "
+                    "VALUES('retention_last_run',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (json.dumps(result, separators=(",", ":"), sort_keys=True), result["completed_at"]),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="face_retention.purge_completed",
+                    request_id=request_id,
+                    details={
+                        "former_people_purged": former_purged,
+                        "review_detections_purged": review_purged,
+                    },
+                )
+                connection.commit()
+            except (sqlite3.Error, ValueError):
+                connection.rollback()
+                raise
+        return result
+
+    async def kill_switch(
+        self,
+        *,
+        confirmation: str,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        if confirmation != "PURGE ALL FACE DATA":
+            raise EnrollmentError("Typed confirmation did not match")
+        if self._kill_switching:
+            raise ScanUnavailable("The face-data purge is already in progress")
+        if not self.is_enabled():
+            if not self._kill_switch_complete:
+                self._kill_switching = True
+                try:
+                    self._finalize_kill_switch_storage()
+                    self._kill_switch_complete = True
+                finally:
+                    self._kill_switching = False
+            return {"enabled": False, "purged_people": 0, "purged_media": 0}
+        self._kill_switching = True
+        self._retention_paused = True
+        complete = False
+        try:
+            await self._stop_scan_for_purge()
+            jobs = [
+                job for job in self._jobs.values()
+                if job.state in {"queued", "running"}
+            ]
+            for job in jobs:
+                job.cancel_event.set()
+            job_tasks = [job.task for job in jobs if job.task is not None]
+            if job_tasks:
+                await asyncio.gather(*job_tasks, return_exceptions=False)
+            with connect(self.config) as connection:
+                connection.execute("PRAGMA secure_delete=ON")
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    people_count = connection.execute(
+                        "SELECT COUNT(*) FROM people"
+                    ).fetchone()[0]
+                    media_count = connection.execute(
+                        "SELECT COUNT(*) FROM media_files"
+                    ).fetchone()[0]
+                    connection.execute("DELETE FROM people")
+                    connection.execute("DELETE FROM media_files")
+                    connection.execute("DELETE FROM pipeline_meta")
+                    connection.execute(
+                        "INSERT INTO pipeline_meta(key,value,updated_at) "
+                        "VALUES('face_kill_switch','true',?)",
+                        (_utc_now(),),
+                    )
+                    audit(
+                        connection,
+                        actor_user_id=actor_user_id,
+                        action="face_kill_switch.activated",
+                        request_id=request_id,
+                        details={
+                            "purged_people": people_count,
+                            "purged_media": media_count,
+                        },
+                    )
+                    connection.commit()
+                except (sqlite3.Error, ValueError):
+                    connection.rollback()
+                    raise
+                self._finalize_kill_switch_storage()
+                complete = True
+            self._scan_control_path.unlink(missing_ok=True)
+            return {
+                "enabled": False,
+                "purged_people": people_count,
+                "purged_media": media_count,
+            }
+        finally:
+            self._kill_switching = False
+            self._kill_switch_complete = complete
+            self._retention_paused = False
+
+    def _finalize_kill_switch_storage(self) -> None:
+        with connect(self.config) as connection:
+            connection.execute("PRAGMA secure_delete=ON")
+            checkpoint = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if checkpoint is None or checkpoint[0] != 0:
+                raise sqlite3.OperationalError(
+                    "Could not checkpoint the face database after purge"
+                )
+            connection.execute("VACUUM")
+
+    async def _stop_scan_for_purge(self) -> None:
+        await self.stop_scan()
+        for _ in range(75):
+            state = self._scan_state()
+            active = state.get("state") in {"queued", "scanning", "paused", "stopping"}
+            worker_alive = self._pid_is_alive(state.get("worker_pid"))
+            if not active and not worker_alive:
+                return
+            await asyncio.sleep(0.2)
+        raise ScanUnavailable(
+            "The active face worker did not stop; the biometric purge was not started"
+        )
 
     def _scan_state(self) -> dict:
         return _scan_state(self.config)
@@ -335,9 +656,13 @@ class FaceService:
     ) -> dict:
         if self.database_path is None:
             raise RuntimeError("Face service has not been initialized")
+        if not self.is_enabled():
+            raise ScanUnavailable("Face indexing is disabled")
         if self.settings_service is None:
             raise ScanUnavailable("Configured sources cannot be verified")
         async with self._job_lock:
+            if not self.is_enabled():
+                raise ScanUnavailable("Face indexing is disabled")
             if self._scan_process is not None:
                 if self._scan_process.poll() is None:
                     raise ScanConflict("A media scan is already running")
@@ -603,7 +928,11 @@ class FaceService:
     ) -> dict:
         if self.database_path is None:
             raise RuntimeError("Face service has not been initialized")
+        if not self.is_enabled():
+            raise EnrollmentUnavailable("Face indexing is disabled")
         async with self._job_lock:
+            if not self.is_enabled():
+                raise EnrollmentUnavailable("Face indexing is disabled")
             self._expire_jobs()
             if any(job.state in {"queued", "running"} for job in self._jobs.values()):
                 raise EnrollmentConflict("Another enrollment preview is already running")
@@ -846,6 +1175,8 @@ class FaceService:
         request_id: str | None,
         edits: list[dict],
     ) -> dict:
+        if not self.is_enabled():
+            raise EnrollmentUnavailable("Face indexing is disabled")
         job = self._jobs.get(job_id)
         if job is None or job.actor_user_id != actor_user_id:
             raise KeyError("Enrollment job was not found")
@@ -881,6 +1212,7 @@ class FaceService:
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                self._require_enabled_in_transaction(connection)
                 candidate_ids = {person["id"] for person in prepared.people}
                 for source in prepared.people:
                     folder = source["folder"]
@@ -908,7 +1240,8 @@ class FaceService:
                     if target_exists and target_id == source["id"]:
                         current = connection.execute(
                             "SELECT display_name,status,consent_state,consent_at,notice_version,"
-                            "employee_id,email FROM people WHERE id=?", (target_id,)
+                            "consent_basis_note,former_at,employee_id,email FROM people WHERE id=?",
+                            (target_id,),
                         ).fetchone()
                     display_name = normalize_name(
                         edit.get("rename_to")
@@ -925,12 +1258,18 @@ class FaceService:
                     notice_version = edit.get(
                         "notice_version", current["notice_version"] if current is not None else None
                     )
+                    consent_basis_note = edit.get(
+                        "consent_basis_note",
+                        current["consent_basis_note"] if current is not None else None,
+                    )
                     if consent_state in {"consented", "lawful_basis"} and not (
                         consent_at and notice_version
                     ):
                         raise EnrollmentError(
                             "Consent or legal-basis state requires a date and notice version"
                         )
+                    if consent_state == "lawful_basis" and not consent_basis_note:
+                        raise EnrollmentError("A legal-basis note is required")
                     status_value = edit.get("status") or source["status"]
                     if consent_state == "opted_out":
                         status_value = "opted_out"
@@ -938,14 +1277,18 @@ class FaceService:
                         status_value = current["status"]
                     if consent_state == "opted_out":
                         status_value = "opted_out"
+                    if status_value == "opted_out":
+                        consent_state = "opted_out"
                     if not target_exists:
+                        former_at = now if status_value == "former" else None
                         connection.execute(
                             "INSERT INTO people(id,display_name,normalized_name,status,source_folder,"
-                            "consent_state,consent_at,notice_version,opted_out_at,created_at,employee_id,email) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "consent_state,consent_at,notice_version,consent_basis_note,former_at,"
+                            "opted_out_at,created_at,employee_id,email) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 target_id, display_name, display_name.casefold(), status_value,
                                 f"{prepared.root_identity}/{folder}", consent_state, consent_at, notice_version,
+                                consent_basis_note, former_at,
                                 now if status_value == "opted_out" else None, now,
                                 edit.get("employee_id", source["employee_id"]),
                                 edit.get("email", source["email"]),
@@ -955,13 +1298,19 @@ class FaceService:
                     elif target_id == source["id"]:
                         if current is None:
                             raise EnrollmentError("Could not verify an existing person record")
+                        former_at = (
+                            current["former_at"] or now
+                            if status_value == "former" else None
+                        )
                         connection.execute(
                             "UPDATE people SET display_name=?,normalized_name=?,status=?,consent_state=?,"
-                            "consent_at=?,notice_version=?,employee_id=?,email=?,opted_out_at=? WHERE id=?",
+                            "consent_at=?,notice_version=?,consent_basis_note=?,former_at=?,employee_id=?,"
+                            "email=?,opted_out_at=? WHERE id=?",
                             (
                                 display_name, display_name.casefold(), status_value, consent_state,
                                 edit.get("consent_at", current["consent_at"]),
                                 edit.get("notice_version", current["notice_version"]),
+                                consent_basis_note, former_at,
                                 edit.get("employee_id", source["employee_id"] or current["employee_id"]),
                                 edit.get("email", source["email"] or current["email"]),
                                 now if status_value == "opted_out" else None, target_id,
@@ -971,6 +1320,12 @@ class FaceService:
                         connection.execute("DELETE FROM detections WHERE person_id = ?", (target_id,))
                         connection.execute(
                             "DELETE FROM enrollment_images WHERE person_id = ?", (target_id,)
+                        )
+                        connection.execute(
+                            "DELETE FROM face_hard_negatives WHERE person_id = ?", (target_id,)
+                        )
+                        connection.execute(
+                            "DELETE FROM enrollment_sources WHERE person_id = ?", (target_id,)
                         )
 
                 for source in prepared.people:
@@ -993,19 +1348,22 @@ class FaceService:
                             "This source folder is already linked to another person; resolve it in People first"
                         )
 
-                    connection.execute(
-                        "INSERT OR IGNORE INTO enrollment_sources"
-                        "(source_key,person_id,applied_by,source_root_id,relative_path,created_at) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (
-                            self._source_key(prepared.root_identity, folder), target_id,
-                            actor_user_id, prepared.root_identity, folder, now,
-                        ),
-                    )
-
                     target_consent = connection.execute(
                         "SELECT status, consent_state FROM people WHERE id = ?", (target_id,)
                     ).fetchone()
+                    if (
+                        target_consent["status"] != "opted_out"
+                        and target_consent["consent_state"] != "opted_out"
+                    ):
+                        connection.execute(
+                            "INSERT OR IGNORE INTO enrollment_sources"
+                            "(source_key,person_id,applied_by,source_root_id,relative_path,created_at) "
+                            "VALUES(?,?,?,?,?,?)",
+                            (
+                                self._source_key(prepared.root_identity, folder), target_id,
+                                actor_user_id, prepared.root_identity, folder, now,
+                            ),
+                        )
                     source_consent = (
                         target_consent["consent_state"]
                         if target_id == source["id"]
@@ -1069,7 +1427,13 @@ class FaceService:
                     },
                 )
                 connection.commit()
-            except (sqlite3.Error, EnrollmentError, EnrollmentConflict, ValueError):
+            except (
+                sqlite3.Error,
+                EnrollmentError,
+                EnrollmentConflict,
+                EnrollmentUnavailable,
+                ValueError,
+            ):
                 connection.rollback()
                 raise
 
@@ -1151,7 +1515,8 @@ class FaceService:
         with connect(self.config) as connection:
             rows = connection.execute(
                 "SELECT people.id,people.display_name,people.status,people.employee_id,people.email,"
-                "people.consent_state,people.consent_at,people.notice_version,people.created_at,"
+                "people.consent_state,people.consent_at,people.notice_version,"
+                "people.consent_basis_note,people.former_at,people.created_at,"
                 "COUNT(enrollment_images.id) AS reference_count "
                 "FROM people LEFT JOIN enrollment_images ON enrollment_images.person_id=people.id "
                 "GROUP BY people.id ORDER BY people.display_name COLLATE NOCASE"
@@ -1202,6 +1567,8 @@ class FaceService:
         actor_user_id: str,
         request_id: str | None,
     ) -> dict:
+        if not self.is_enabled():
+            raise ReviewConflict("Face matching is disabled")
         if action not in {"confirm", "reject", "someone_else"}:
             raise ValueError("Unsupported review action")
         now = _utc_now()
@@ -1212,6 +1579,7 @@ class FaceService:
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                self._require_enabled_in_transaction(connection)
                 row = connection.execute(
                     "SELECT d.id,d.person_id,d.embedding,d.model_id,d.status,d.quality,"
                     "r.status AS review_status,r.proposed_person_id "
@@ -1322,7 +1690,14 @@ class FaceService:
                     },
                 )
                 connection.commit()
-            except (KeyError, ValueError, ReviewConflict, sqlite3.Error, FaceCryptoError):
+            except (
+                KeyError,
+                ValueError,
+                ReviewConflict,
+                EnrollmentUnavailable,
+                sqlite3.Error,
+                FaceCryptoError,
+            ):
                 connection.rollback()
                 raise
         return {
@@ -1618,25 +1993,30 @@ class FaceService:
         }
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('face_calibration',?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
-                (json.dumps(calibration, separators=(",", ":"), sort_keys=True), _utc_now()),
-            )
-            audit(
-                connection,
-                actor_user_id=actor_user_id,
-                action="face_calibration.completed",
-                request_id=request_id,
-                details={
-                    "validation_count": len(samples),
-                    "positives": calibration["positives"],
-                    "negatives": calibration["negatives"],
-                    "target_false_match_rate": target_false_match_rate,
-                    "auto_accept_enabled": False,
-                },
-            )
-            connection.commit()
+            try:
+                self._require_enabled_in_transaction(connection)
+                connection.execute(
+                    "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('face_calibration',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (json.dumps(calibration, separators=(",", ":"), sort_keys=True), _utc_now()),
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    action="face_calibration.completed",
+                    request_id=request_id,
+                    details={
+                        "validation_count": len(samples),
+                        "positives": calibration["positives"],
+                        "negatives": calibration["negatives"],
+                        "target_false_match_rate": target_false_match_rate,
+                        "auto_accept_enabled": False,
+                    },
+                )
+                connection.commit()
+            except (EnrollmentUnavailable, sqlite3.Error):
+                connection.rollback()
+                raise
         return calibration
 
     def set_auto_accept(
@@ -1649,6 +2029,7 @@ class FaceService:
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                self._require_enabled_in_transaction(connection)
                 row = connection.execute(
                     "SELECT value FROM pipeline_meta WHERE key='face_calibration'"
                 ).fetchone()
@@ -1697,7 +2078,7 @@ class FaceService:
                     details={"enabled": enabled},
                 )
                 connection.commit()
-            except (CalibrationConflict, sqlite3.Error):
+            except (CalibrationConflict, EnrollmentUnavailable, sqlite3.Error):
                 connection.rollback()
                 raise
         return self.get_calibration()
@@ -1745,11 +2126,16 @@ class FaceService:
         request_id: str | None,
         changes: dict,
     ) -> dict:
+        if not self.is_enabled():
+            raise EnrollmentError("Face management is disabled")
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 person = connection.execute(
-                    "SELECT id,display_name,status FROM people WHERE id = ?", (person_id,)
+                    "SELECT id,display_name,status,consent_state,consent_at,notice_version,"
+                    "consent_basis_note "
+                    "FROM people WHERE id = ?",
+                    (person_id,),
                 ).fetchone()
                 if person is None:
                     raise KeyError("Person was not found")
@@ -1760,9 +2146,38 @@ class FaceService:
                         raise EnrollmentError("A person name cannot be empty")
                     updates["display_name"] = display_name
                     updates["normalized_name"] = display_name.casefold()
-                for key in ("employee_id", "email", "status", "consent_state", "consent_at", "notice_version"):
+                for key in (
+                    "employee_id", "email", "status", "consent_state", "consent_at",
+                    "notice_version", "consent_basis_note",
+                ):
                     if key in changes:
                         updates[key] = changes[key]
+                effective_consent_state = updates.get("consent_state", person["consent_state"])
+                effective_basis_note = updates.get(
+                    "consent_basis_note", person["consent_basis_note"]
+                )
+                effective_consent_at = updates.get("consent_at", person["consent_at"])
+                effective_notice_version = updates.get(
+                    "notice_version", person["notice_version"]
+                )
+                if (
+                    effective_consent_state == "lawful_basis"
+                    and not effective_basis_note
+                    and ("consent_state" in updates or "consent_basis_note" in updates)
+                ):
+                    raise EnrollmentError("A legal-basis note is required")
+                if (
+                    effective_consent_state in {"consented", "lawful_basis"}
+                    and ("consent_state" in updates or "consent_at" in updates or "notice_version" in updates)
+                    and not (effective_consent_at and effective_notice_version)
+                ):
+                    raise EnrollmentError(
+                        "Consent or legal-basis state requires a date and notice version"
+                    )
+                if updates.get("status") == "former" and person["status"] != "former":
+                    updates["former_at"] = _utc_now()
+                elif updates.get("status") == "active":
+                    updates["former_at"] = None
                 if updates:
                     assignments = ",".join(f"{key}=?" for key in updates)
                     connection.execute(
@@ -1777,6 +2192,12 @@ class FaceService:
                     )
                     connection.execute("DELETE FROM detections WHERE person_id = ?", (person_id,))
                     connection.execute("DELETE FROM enrollment_images WHERE person_id = ?", (person_id,))
+                    connection.execute(
+                        "DELETE FROM face_hard_negatives WHERE person_id = ?", (person_id,)
+                    )
+                    connection.execute(
+                        "DELETE FROM enrollment_sources WHERE person_id = ?", (person_id,)
+                    )
                 audit(
                     connection,
                     actor_user_id=actor_user_id,
@@ -1799,6 +2220,8 @@ class FaceService:
         actor_user_id: str,
         request_id: str | None,
     ) -> None:
+        if not self.is_enabled():
+            raise EnrollmentError("Face management is disabled")
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:

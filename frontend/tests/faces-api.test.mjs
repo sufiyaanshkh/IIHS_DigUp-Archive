@@ -140,6 +140,52 @@ test("review and calibration endpoints authenticate reads and protect writes wit
   }
 });
 
+test("privacy governance API uses authenticated no-store requests and CSRF on writes", async () => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ events: [], total: 0 }),
+    };
+  };
+  try {
+    await facesApi.audit();
+    await facesApi.retention();
+    await facesApi.saveRetention({
+      former_employee_days: 365,
+      review_detection_days: 90,
+    });
+    await facesApi.purgeRetention();
+    await facesApi.killSwitch("PURGE ALL FACE DATA");
+    assert.deepEqual(captured.map(({ url }) => url), [
+      "/api/faces/audit",
+      "/api/faces/retention",
+      "/api/faces/retention",
+      "/api/faces/retention/purge",
+      "/api/faces/kill-switch",
+    ]);
+    assert.deepEqual(JSON.parse(captured[2].init.body), {
+      former_employee_days: 365,
+      review_detection_days: 90,
+    });
+    assert.deepEqual(JSON.parse(captured[4].init.body), {
+      confirmation: "PURGE ALL FACE DATA",
+    });
+    for (const { init } of captured) {
+      assert.equal(init.credentials, "same-origin");
+      assert.equal(init.cache, "no-store");
+    }
+    for (const { init } of captured.filter(({ init }) => init.method)) {
+      assert.equal(init.headers["X-CSRF-Token"], "token");
+    }
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test("review state allows Apply only after a completed preview with a selected person", () => {
   const job = {
     id: "job",

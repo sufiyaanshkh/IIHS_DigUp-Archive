@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
-import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus, type FaceScanStatus } from "@/lib/faces-api";
+import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceAuditEvent, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus, type FaceRetentionPolicy, type FaceScanStatus } from "@/lib/faces-api";
 import { ArchiveApiError } from "@/lib/archive-api";
 import { settingsApi } from "@/lib/settings-api";
 import { FaceCalibrationPanel } from "@/components/settings/face-calibration-panel";
@@ -17,6 +17,7 @@ type PersonDraft = {
   consent_state: FaceConsentState;
   consent_date: string;
   notice_version: string;
+  consent_basis_note: string;
 };
 
 const statusLabels: Record<string, string> = {
@@ -62,6 +63,7 @@ function personDraft(person: FacePerson): PersonDraft {
     consent_state: person.consent_state,
     consent_date: person.consent_at?.slice(0, 10) ?? "",
     notice_version: person.notice_version ?? "",
+    consent_basis_note: person.consent_basis_note ?? "",
   };
 }
 
@@ -80,6 +82,12 @@ export function PeoplePanel({
   const [scanStatus, setScanStatus] = useState<FaceScanStatus | null>(null);
   const [personDrafts, setPersonDrafts] = useState<Record<string, PersonDraft>>({});
   const [noticeText, setNoticeText] = useState("");
+  const [faceEnabled, setFaceEnabled] = useState(false);
+  const [retention, setRetention] = useState<FaceRetentionPolicy | null>(null);
+  const [retentionFormerDays, setRetentionFormerDays] = useState("");
+  const [retentionReviewDays, setRetentionReviewDays] = useState("");
+  const [auditEvents, setAuditEvents] = useState<FaceAuditEvent[]>([]);
+  const [killConfirmation, setKillConfirmation] = useState("");
   const [selectedRoot, setSelectedRoot] = useState<FolderSelection | null>(null);
   const [exclusionRef, setExclusionRef] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -99,15 +107,32 @@ export function PeoplePanel({
     setScanStatus(nextScanStatus);
   }, []);
 
+  const refreshAudit = useCallback(async () => {
+    const result = await facesApi.audit();
+    setAuditEvents(result.events);
+  }, []);
+
   useEffect(() => {
     let active = true;
-    Promise.all([facesApi.people(), facesApi.notice(), facesApi.scanStatus()])
-      .then(([nextPeople, configuredNotice, nextScanStatus]) => {
+    facesApi.status()
+      .then(async (status) => {
+        if (!active) return;
+        setFaceEnabled(status.enabled);
+        const [auditResult] = await Promise.all([facesApi.audit()]);
+        if (!active) return;
+        setAuditEvents(auditResult.events);
+        if (!status.enabled) return;
+        const [nextPeople, configuredNotice, nextScanStatus, nextRetention] = await Promise.all([
+          facesApi.people(), facesApi.notice(), facesApi.scanStatus(), facesApi.retention(),
+        ]);
         if (!active) return;
         setPeople(nextPeople);
         setPersonDrafts(Object.fromEntries(nextPeople.map((person) => [person.id, personDraft(person)])));
         setNoticeText(configuredNotice.text);
         setScanStatus(nextScanStatus);
+        setRetention(nextRetention);
+        setRetentionFormerDays(nextRetention.former_employee_days?.toString() ?? "");
+        setRetentionReviewDays(nextRetention.review_detection_days?.toString() ?? "");
       })
       .catch((reason: unknown) => {
         if (active) setError(reason instanceof Error ? reason.message : "People could not be loaded.");
@@ -301,6 +326,7 @@ export function PeoplePanel({
       consent_state: draft.consent_state,
       consent_at: draft.consent_date ? `${draft.consent_date}T00:00:00.000Z` : null,
       notice_version: draft.notice_version || null,
+      consent_basis_note: draft.consent_basis_note || null,
     };
     setBusy(true);
     setError(null);
@@ -331,13 +357,98 @@ export function PeoplePanel({
     }
   }
 
+  async function saveRetention() {
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await facesApi.saveRetention({
+        former_employee_days: retentionFormerDays ? Number(retentionFormerDays) : null,
+        review_detection_days: retentionReviewDays ? Number(retentionReviewDays) : null,
+      });
+      setRetention(saved);
+      setNotice("Retention policy saved.");
+      try {
+        await refreshAudit();
+      } catch (reason) {
+        setError(
+          `Retention policy saved, but the audit viewer could not refresh: ${
+            reason instanceof Error ? reason.message : "unknown error"
+          }`,
+        );
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Retention policy could not be saved.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function purgeRetainedData() {
+    setBusy(true);
+    setError(null);
+    try {
+      await facesApi.purgeRetention();
+      setNotice("Retention purge completed and was audited.");
+      try {
+        setRetention(await facesApi.retention());
+      } catch (reason) {
+        setError(
+          `Retention purge completed, but its status could not refresh: ${
+            reason instanceof Error ? reason.message : "unknown error"
+          }`,
+        );
+      }
+      try {
+        await refreshAudit();
+      } catch (reason) {
+        setError(
+          `Retention purge completed, but the audit viewer could not refresh: ${
+            reason instanceof Error ? reason.message : "unknown error"
+          }`,
+        );
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Retention purge could not complete.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function activateKillSwitch() {
+    setBusy(true);
+    setError(null);
+    try {
+      await facesApi.killSwitch(killConfirmation);
+      setFaceEnabled(false);
+      setPeople([]);
+      setPersonDrafts({});
+      setKillConfirmation("");
+      setRetention(null);
+      setNotice("Face matching is disabled and the biometric data purge completed.");
+      try {
+        await refreshAudit();
+      } catch (reason) {
+        setError(
+          `The purge completed, but the audit viewer could not refresh: ${
+            reason instanceof Error ? reason.message : "unknown error"
+          }`,
+        );
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The face-data purge could not complete.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const selectedCount = job?.people.filter((person) =>
     !person.skipped && !drafts[person.folder]?.skip).length ?? 0;
   const invalidConsent = job?.people.some((person) => {
     const edit = drafts[person.folder];
     return !person.skipped && !edit?.skip
       && (edit?.consent_state === "consented" || edit?.consent_state === "lawful_basis")
-      && (!edit.consent_at || !edit.notice_version?.trim());
+      && (!edit.consent_at || !edit.notice_version?.trim()
+        || (edit.consent_state === "lawful_basis" && !edit.consent_basis_note?.trim()));
   }) ?? false;
 
   return (
@@ -345,6 +456,7 @@ export function PeoplePanel({
       {error && <p role="alert" className="rounded-md border border-brick/25 bg-[#fff6f3] px-3 py-2 text-sm text-brick">{error}</p>}
       {notice && <p role="status" className="rounded-md border border-emerald-700/20 bg-emerald-50 px-3 py-2 text-sm text-emerald-900">{notice}</p>}
 
+      {faceEnabled ? <>
       <FaceCalibrationPanel />
 
       <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
@@ -458,6 +570,11 @@ export function PeoplePanel({
                       onChange={(event) => updateEnrollmentDraft(person.folder, { notice_version: event.target.value || null })}
                       className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
                   </label>
+                  {edit.consent_state === "lawful_basis" && <label className="text-xs font-medium text-ink/70 sm:col-span-2">Legal-basis note
+                    <textarea value={edit.consent_basis_note ?? ""} maxLength={500} disabled={person.skipped}
+                      onChange={(event) => updateEnrollmentDraft(person.folder, { consent_basis_note: event.target.value })}
+                      className="mt-1 w-full rounded-md border border-rule-grey/45 p-2 text-sm text-ink" />
+                  </label>}
                 </div>
                 {person.photos.length > 0 && <ul className="mt-4 grid gap-3 sm:grid-cols-2">
                   {person.photos.map((photo) => {
@@ -490,7 +607,7 @@ export function PeoplePanel({
                 </ul>}
               </article>;
             })}
-            {invalidConsent && <p role="alert" className="text-xs text-brick">A consent or legal-basis state needs both a date and notice version. Nothing will be stored until these are recorded.</p>}
+            {invalidConsent && <p role="alert" className="text-xs text-brick">A consent or legal-basis state needs a date and notice version; legal basis also needs a note. Nothing will be stored until these are recorded.</p>}
             <Button type="button" disabled={busy || selectedCount === 0 || invalidConsent}
               onClick={() => void applyEnrollment()}>
               {busy ? "Applying…" : "Apply reviewed enrollment"}
@@ -615,6 +732,11 @@ export function PeoplePanel({
                     onChange={(event) => updatePersonDraft(person.id, { notice_version: event.target.value })}
                     className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
                 </label>
+                {draft.consent_state === "lawful_basis" && <label className="text-xs font-medium text-ink/70 sm:col-span-2">Legal-basis note
+                  <textarea value={draft.consent_basis_note} maxLength={500} disabled={busy}
+                    onChange={(event) => updatePersonDraft(person.id, { consent_basis_note: event.target.value })}
+                    className="mt-1 w-full rounded-md border border-rule-grey/45 p-2 text-sm text-ink" />
+                </label>}
               </div>
               <div className="mt-4 border-t border-rule-grey/25 pt-3">
                 {deleteTarget === person.id ? <>
@@ -632,6 +754,63 @@ export function PeoplePanel({
               </div>
             </article>;
           })}
+        </div>
+      </section>
+      </> : <section role="status" className="rounded-lg border border-amber-700/25 bg-amber-50 p-4 text-sm text-amber-950">
+        {loading ? "Checking face feature status…" :
+          "Face matching is disabled. The biometric-data purge has been applied; DigUp text search remains available."}
+      </section>}
+
+      <section className="space-y-4 rounded-lg border border-rule-grey/45 bg-white p-4 sm:p-5">
+        <div>
+          <h2 className="text-sm font-semibold text-ink">Privacy, retention and audit</h2>
+          <p className="mt-1 text-xs leading-5 text-ink/55">Retention purges are permanent and recorded. Dates are measured from former-status or review-detection creation.</p>
+        </div>
+        {faceEnabled && <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-xs font-medium text-ink/70">Former-person retention (days)
+            <input type="number" min={1} max={3650} value={retentionFormerDays} disabled={busy}
+              onChange={(event) => setRetentionFormerDays(event.target.value)}
+              className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
+          </label>
+          <label className="text-xs font-medium text-ink/70">Review-detection retention (days)
+            <input type="number" min={1} max={3650} value={retentionReviewDays} disabled={busy}
+              onChange={(event) => setRetentionReviewDays(event.target.value)}
+              className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
+          </label>
+          <div className="flex flex-wrap gap-2 sm:col-span-2">
+            <Button type="button" variant="outline" size="small" disabled={busy} onClick={() => void saveRetention()}>Save retention policy</Button>
+            <Button type="button" variant="outline" size="small" disabled={busy || (!retention?.former_employee_days && !retention?.review_detection_days)}
+              onClick={() => void purgeRetainedData()}>Run purge now</Button>
+          </div>
+          {retention?.last_run && <p className="text-xs text-ink/55 sm:col-span-2">
+            Last purge: {retention.last_run.former_people_purged} former people and {retention.last_run.review_detections_purged} review detections · {new Date(retention.last_run.completed_at).toLocaleString()}
+          </p>}
+          {retention?.last_error && <p role="alert" className="text-xs text-brick sm:col-span-2">{retention.last_error}</p>}
+        </div>}
+        {faceEnabled && <div className="rounded-md border border-brick/25 p-3">
+          <p className="text-xs leading-5 text-ink/70">Emergency action: permanently delete all face records and disable this feature. This does not alter DigUp’s media index or source files.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <input value={killConfirmation} maxLength={64} disabled={busy}
+              onChange={(event) => setKillConfirmation(event.target.value)}
+              aria-label="Type PURGE ALL FACE DATA"
+              placeholder="Type PURGE ALL FACE DATA"
+              className="h-9 min-w-[240px] rounded-md border border-rule-grey/45 px-2 text-sm" />
+            <Button type="button" variant="outline" size="small" disabled={busy || killConfirmation !== "PURGE ALL FACE DATA"}
+              onClick={() => void activateKillSwitch()}>Purge all face data</Button>
+          </div>
+        </div>}
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-ink">Admin audit events</h3>
+            <Button type="button" variant="ghost" size="small" disabled={busy} onClick={() => void refreshAudit()}>Refresh</Button>
+          </div>
+          {auditEvents.length === 0 ? <p className="mt-2 text-xs text-ink/55">No audit events.</p> :
+            <ul className="mt-2 max-h-64 space-y-2 overflow-auto text-xs">
+              {auditEvents.map((event, index) => <li key={`${event.request_id ?? event.action}-${event.created_at}-${index}`} className="border-t border-rule-grey/25 pt-2">
+                <span className="font-medium">{event.action}</span> · {event.actor_user_id} · {new Date(event.created_at).toLocaleString()}
+                {event.target_person_id && <span className="block text-ink/50">Person record: {event.target_person_id}</span>}
+              </li>)}
+            </ul>}
         </div>
       </section>
     </div>

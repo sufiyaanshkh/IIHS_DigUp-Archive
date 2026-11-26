@@ -77,14 +77,36 @@ export type FacePerson = {
   consent_state: FaceConsentState;
   consent_at: string | null;
   notice_version: string | null;
+  consent_basis_note: string | null;
+  former_at: string | null;
   created_at: string;
   reference_count: number;
 };
 
 export type FacePersonUpdate = Partial<Pick<
   FacePerson,
-  "display_name" | "status" | "employee_id" | "email" | "consent_state" | "consent_at" | "notice_version"
+  "display_name" | "status" | "employee_id" | "email" | "consent_state" | "consent_at" |
+  "notice_version" | "consent_basis_note"
 >>;
+
+export type FaceRetentionPolicy = {
+  former_employee_days: number | null;
+  review_detection_days: number | null;
+  last_run: {
+    former_people_purged: number;
+    review_detections_purged: number;
+    completed_at: string;
+  } | null;
+  last_error: string | null;
+};
+
+export type FaceAuditEvent = {
+  actor_user_id: string;
+  action: string;
+  target_person_id: string | null;
+  request_id: string | null;
+  created_at: string;
+};
 
 export type FaceReviewItem = {
   detection_id: string;
@@ -156,6 +178,7 @@ export type EnrollmentEdit = {
   consent_state?: FaceConsentState;
   consent_at?: string | null;
   notice_version?: string | null;
+  consent_basis_note?: string | null;
 };
 
 export class FaceApiError extends Error {
@@ -222,6 +245,20 @@ export function buildEnrollmentEdits(
 
 export const facesApi = {
   status: () => request<FaceStatus>("/api/faces/status"),
+  audit: () => request<{ events: FaceAuditEvent[]; total: number }>("/api/faces/audit"),
+  retention: () => request<FaceRetentionPolicy>("/api/faces/retention"),
+  saveRetention: (policy: Pick<FaceRetentionPolicy, "former_employee_days" | "review_detection_days">) =>
+    request<FaceRetentionPolicy>("/api/faces/retention", json("PUT", policy)),
+  purgeRetention: () => request<{
+    former_people_purged: number;
+    review_detections_purged: number;
+    completed_at?: string;
+  }>("/api/faces/retention/purge", json("POST", {})),
+  killSwitch: (confirmation: string) => request<{
+    enabled: boolean;
+    purged_people: number;
+    purged_media: number;
+  }>("/api/faces/kill-switch", json("POST", { confirmation })),
   searchPeople: async () => (await request<{
     people: Array<Pick<FacePerson, "id" | "display_name">>;
   }>("/api/faces/search-people")).people,

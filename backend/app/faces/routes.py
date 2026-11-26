@@ -6,7 +6,12 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from app.auth.authorization import AuthenticatedSession, require_csrf, require_roles
+from app.auth.authorization import (
+    AuthenticatedSession,
+    current_session,
+    require_csrf,
+    require_roles,
+)
 from app.faces.crypto import FaceCryptoError
 from app.faces.db import audit, connect
 from app.faces.calibration import CalibrationInsufficientData
@@ -20,6 +25,8 @@ from app.faces.schemas import (
     NoticeUpdateRequest,
     PersonDeleteRequest,
     PersonUpdateRequest,
+    RetentionPolicyRequest,
+    KillSwitchRequest,
     ReviewDecisionRequest,
 )
 from app.faces.service import (
@@ -41,6 +48,20 @@ _ADMIN = ("SUPER_ADMIN", "ADMIN")
 
 def create_router(service: FaceService) -> APIRouter:
     router = APIRouter(prefix="/api/faces", tags=["faces"])
+
+    def require_enabled_for(*roles: str):
+        def check(
+            session: AuthenticatedSession = Depends(current_session),
+        ) -> None:
+            if session.role not in roles:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You are not allowed to perform this operation",
+                )
+            if not service.is_enabled():
+                raise HTTPException(status_code=503, detail="Face matching is disabled")
+
+        return check
 
     def record_read(
         request: Request,
@@ -74,7 +95,23 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "faces.status.viewed")
         return service.status()
 
-    @router.get("/search-people")
+    @router.get("/audit")
+    def audit_events(
+        request: Request,
+        limit: int = 50,
+        offset: int = 0,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+    ) -> dict:
+        if not 1 <= limit <= 100 or not 0 <= offset <= 10_000_000:
+            raise HTTPException(status_code=422, detail="Invalid audit page")
+        record_read(request, actor, "face_audit.viewed", details={"limit": limit, "offset": offset})
+        events, total = service.list_audit_events(limit=limit, offset=offset)
+        return {"events": events, "total": total, "limit": limit, "offset": offset}
+
+    @router.get(
+        "/search-people",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
     def search_people(
         request: Request,
         actor: AuthenticatedSession = Depends(
@@ -84,7 +121,10 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "people.search_options.viewed")
         return {"people": service.list_search_people()}
 
-    @router.get("/scan")
+    @router.get(
+        "/scan",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
     def media_scan_status(
         actor: AuthenticatedSession = Depends(
             require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
@@ -92,7 +132,10 @@ def create_router(service: FaceService) -> APIRouter:
     ) -> dict:
         return service.scan_status()
 
-    @router.get("/review")
+    @router.get(
+        "/review",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
     def review_queue(
         request: Request,
         limit: int = 25,
@@ -155,7 +198,10 @@ def create_router(service: FaceService) -> APIRouter:
             })
         return {"detections": detections, "total": total, "limit": limit, "offset": offset}
 
-    @router.post("/review/{detection_id}")
+    @router.post(
+        "/review/{detection_id}",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
     def decide_review(
         detection_id: str,
         body: ReviewDecisionRequest,
@@ -178,6 +224,8 @@ def create_router(service: FaceService) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ReviewConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except EnrollmentUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FaceCryptoError as exc:
@@ -186,7 +234,7 @@ def create_router(service: FaceService) -> APIRouter:
                 detail="Stored biometric data could not be safely processed",
             ) from exc
 
-    @router.get("/calibration")
+    @router.get("/calibration", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_calibration(
         request: Request,
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
@@ -194,7 +242,7 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "face_calibration.viewed")
         return service.get_calibration()
 
-    @router.post("/calibration")
+    @router.post("/calibration", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     async def run_calibration(
         body: CalibrationRequest,
         request: Request,
@@ -218,11 +266,16 @@ def create_router(service: FaceService) -> APIRouter:
                     "negatives": exc.negatives,
                 },
             ) from exc
+        except EnrollmentUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return service.get_calibration()
 
-    @router.put("/calibration/auto-accept")
+    @router.put(
+        "/calibration/auto-accept",
+        dependencies=[Depends(require_enabled_for(*_ADMIN))],
+    )
     def set_auto_accept(
         body: AutoAcceptRequest,
         request: Request,
@@ -237,8 +290,12 @@ def create_router(service: FaceService) -> APIRouter:
             )
         except CalibrationConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except EnrollmentUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @router.post("/scan", status_code=202)
+    @router.post(
+        "/scan", status_code=202, dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
     async def start_media_scan(
         body: MediaScanRequest,
         request: Request,
@@ -263,7 +320,7 @@ def create_router(service: FaceService) -> APIRouter:
         except ScanUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @router.post("/scan/stop")
+    @router.post("/scan/stop", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     async def stop_media_scan(
         request: Request,
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
@@ -275,7 +332,11 @@ def create_router(service: FaceService) -> APIRouter:
         except ScanUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @router.post("/enrollment/preview", status_code=202)
+    @router.post(
+        "/enrollment/preview",
+        status_code=202,
+        dependencies=[Depends(require_enabled_for(*_ADMIN))],
+    )
     async def preview_enrollment(
         body: EnrollmentPreviewRequest,
         request: Request,
@@ -305,7 +366,7 @@ def create_router(service: FaceService) -> APIRouter:
         except EnrollmentUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @router.get("/jobs/{job_id}")
+    @router.get("/jobs/{job_id}", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_job(
         job_id: str,
         request: Request,
@@ -317,7 +378,9 @@ def create_router(service: FaceService) -> APIRouter:
             raise HTTPException(status_code=404, detail="Enrollment job was not found")
         return job
 
-    @router.post("/enrollment/apply")
+    @router.post(
+        "/enrollment/apply", dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
     async def apply_enrollment(
         body: EnrollmentApplyRequest,
         request: Request,
@@ -350,7 +413,7 @@ def create_router(service: FaceService) -> APIRouter:
                 detail="Enrollment conflicts with an existing person identifier",
             ) from exc
 
-    @router.get("/crops/{crop_id}")
+    @router.get("/crops/{crop_id}", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_crop(
         crop_id: str,
         request: Request,
@@ -374,7 +437,7 @@ def create_router(service: FaceService) -> APIRouter:
             },
         )
 
-    @router.get("/people")
+    @router.get("/people", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def list_people(
         request: Request,
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
@@ -382,7 +445,7 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "people.list.viewed")
         return {"people": service.list_people()}
 
-    @router.get("/notice")
+    @router.get("/notice", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_notice(
         request: Request,
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
@@ -390,7 +453,7 @@ def create_router(service: FaceService) -> APIRouter:
         record_read(request, actor, "people.notice.viewed")
         return {"text": service.get_notice()}
 
-    @router.put("/notice")
+    @router.put("/notice", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def update_notice(
         body: NoticeUpdateRequest,
         request: Request,
@@ -405,7 +468,9 @@ def create_router(service: FaceService) -> APIRouter:
             )
         }
 
-    @router.patch("/people/{person_id}")
+    @router.patch(
+        "/people/{person_id}", dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
     def update_person(
         person_id: str,
         body: PersonUpdateRequest,
@@ -433,7 +498,9 @@ def create_router(service: FaceService) -> APIRouter:
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Person identifier already exists") from exc
 
-    @router.delete("/people/{person_id}")
+    @router.delete(
+        "/people/{person_id}", dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
     def delete_person(
         person_id: str,
         body: PersonDeleteRequest,
@@ -453,5 +520,73 @@ def create_router(service: FaceService) -> APIRouter:
         except EnrollmentError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"deleted": True}
+
+    @router.get("/retention", dependencies=[Depends(require_enabled_for(*_ADMIN))])
+    def read_retention(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+    ) -> dict:
+        record_read(request, actor, "face_retention.policy_viewed")
+        try:
+            return service.get_retention_policy()
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @router.put("/retention", dependencies=[Depends(require_enabled_for(*_ADMIN))])
+    def update_retention(
+        body: RetentionPolicyRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        try:
+            return service.set_retention_policy(
+                former_employee_days=body.former_employee_days,
+                review_detection_days=body.review_detection_days,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post(
+        "/retention/purge", dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
+    async def run_retention_purge(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        try:
+            return await asyncio.to_thread(
+                service.run_retention_purge,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Retention purge could not complete") from exc
+
+    @router.post("/kill-switch")
+    async def activate_kill_switch(
+        body: KillSwitchRequest,
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        record_read(request, actor, "face_kill_switch.requested")
+        try:
+            return await service.kill_switch(
+                confirmation=body.confirmation,
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except EnrollmentError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ScanUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Face data purge could not complete") from exc
 
     return router

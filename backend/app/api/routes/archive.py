@@ -158,6 +158,10 @@ async def _person_search(body: SearchRequest, request: Request, session: Authent
             body, adapter, session, "People filtering is unavailable; showing text-only results."
         )
     try:
+        if not face_service.is_enabled():
+            return await _text_search_without_people(
+                body, adapter, session, "People matching is disabled; showing text-only results."
+            )
         face_service.audit_person_search(
             actor_user_id=session.user_id,
             request_id=getattr(request.state, "request_id", None),
@@ -697,6 +701,12 @@ def media_faces(
     if face_service is None:
         return {"faces": [], "warning": "People matches are unavailable."}
     try:
+        enabled = face_service.is_enabled()
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="People matching is unavailable") from exc
+    if not enabled:
+        return {"faces": [], "warning": "People matching is disabled."}
+    try:
         reference = _authorized_media(request, handle, session)
         if reference.hit.get("kind") not in {"image", "screenshot", "video"}:
             return {"faces": []}
@@ -736,6 +746,12 @@ def reject_media_person_match(
     face_service = getattr(request.app.state, "faces", None)
     if face_service is None:
         raise HTTPException(status_code=503, detail="People matches are unavailable")
+    try:
+        enabled = face_service.is_enabled()
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="People matching is unavailable") from exc
+    if not enabled:
+        raise HTTPException(status_code=503, detail="People matching is disabled")
     try:
         reference = _authorized_media(request, handle, session)
         if reference.hit.get("kind") not in {"image", "screenshot", "video"}:

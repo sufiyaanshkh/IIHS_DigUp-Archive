@@ -256,6 +256,32 @@ class FaceEnrollmentTests(unittest.TestCase):
                 "SELECT COUNT(*) FROM face_audit WHERE action='people.notice.updated'"
             ).fetchone()[0], 1)
 
+    def test_opted_out_enrollment_never_leaves_reference_or_source_records(self) -> None:
+        folder = "Synthetic Opt Out"
+        self._write_synthetic_image(self.root / "enrollment" / folder / "photo.png")
+        service, settings, _ = self._service()
+        job = self._preview(service, settings, "enrollment")
+
+        result = service.apply_enrollment(
+            job_id=job["id"],
+            actor_user_id="admin",
+            request_id="opted-out-enrollment",
+            edits=[{"folder": folder, "status": "opted_out"}],
+        )
+
+        self.assertEqual(result["photos_stored"], 0)
+        with connect(service.config) as connection:
+            person = connection.execute(
+                "SELECT status,consent_state FROM people"
+            ).fetchone()
+            self.assertEqual((person["status"], person["consent_state"]), ("opted_out", "opted_out"))
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM enrollment_images"
+            ).fetchone()[0], 0)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM enrollment_sources"
+            ).fetchone()[0], 0)
+
     def test_preview_route_requires_csrf_and_never_returns_absolute_paths(self) -> None:
         enrollment = self.root / "enrollment"
         self._write_synthetic_image(enrollment / "Person" / "photo.png")

@@ -12,7 +12,7 @@ from pathlib import Path
 from app.faces.config import FacesConfig
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _utc_now() -> str:
@@ -60,6 +60,7 @@ def initialize(config: FacesConfig) -> Path:
                 2: _SCHEMA_V2,
                 3: _SCHEMA_V3,
                 4: _SCHEMA_V4,
+                5: _SCHEMA_V5,
             }
             while current < SCHEMA_VERSION:
                 next_version = current + 1
@@ -273,4 +274,10 @@ CREATE TABLE face_hard_negatives (
 );
 CREATE INDEX face_hard_negatives_person_created
     ON face_hard_negatives(person_id, created_at DESC);
+"""
+
+_SCHEMA_V5 = """
+ALTER TABLE people ADD COLUMN consent_basis_note TEXT;
+ALTER TABLE people ADD COLUMN former_at TEXT;
+UPDATE people SET former_at=created_at WHERE status='former';
 """

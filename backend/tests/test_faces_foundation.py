@@ -5,6 +5,7 @@ import builtins
 import hashlib
 import io
 import os
+import sqlite3
 import stat
 import tempfile
 import unittest
@@ -13,12 +14,13 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app.auth.authorization import AuthenticatedSession, current_session
+from app.auth.authorization import AuthenticatedSession, active_session, current_session
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.faces.adapter import DetectedFace, FakeAdapter
 from app.faces.config import FacesConfig, enabled_from_env
 from app.faces.crypto import FaceCrypto, FaceCryptoError
+from app.faces import db as face_db
 from app.faces.db import connect, initialize
 from app.faces.models import download_models, load_manifest
 from app.main import create_app
@@ -55,7 +57,7 @@ class FaceFoundationTests(unittest.TestCase):
 
         with connect(config) as connection:
             migrations = connection.execute("SELECT version FROM face_migrations").fetchall()
-            self.assertEqual([row["version"] for row in migrations], [1, 2, 3, 4])
+            self.assertEqual([row["version"] for row in migrations], [1, 2, 3, 4, 5])
             self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             for table in (
                 "people", "enrollment_images", "media_files", "detections",
@@ -68,9 +70,52 @@ class FaceFoundationTests(unittest.TestCase):
                 row["name"] for row in connection.execute("PRAGMA table_info(review)")
             }
             self.assertTrue({"reviewed_by", "reviewed_at"} <= review_columns)
+            people_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(people)")
+            }
+            self.assertTrue({"consent_basis_note", "former_at"} <= people_columns)
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(database_path.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(database_path.parent.stat().st_mode), 0o700)
+
+    def test_v5_migration_backfills_former_person_retention_timestamp(self) -> None:
+        config = self.config()
+        config.data_dir.mkdir(parents=True)
+        database_path = config.data_dir / "faces.sqlite"
+        with sqlite3.connect(database_path) as connection:
+            connection.execute(
+                "CREATE TABLE face_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+            )
+            scripts = (
+                face_db._SCHEMA_V1,
+                face_db._SCHEMA_V2,
+                face_db._SCHEMA_V3,
+                face_db._SCHEMA_V4,
+            )
+            for version, script in enumerate(scripts, start=1):
+                face_db._execute_script(connection, script)
+                connection.execute(
+                    "INSERT INTO face_migrations(version,applied_at) VALUES(?,?)",
+                    (version, f"v{version}"),
+                )
+            connection.execute(
+                "INSERT INTO people(id,display_name,normalized_name,status,created_at) "
+                "VALUES('former','Synthetic Former','synthetic former','former',"
+                "'2001-02-03T04:05:06+00:00')"
+            )
+
+        initialize(config)
+
+        with connect(config) as connection:
+            row = connection.execute(
+                "SELECT consent_basis_note,former_at FROM people WHERE id='former'"
+            ).fetchone()
+            self.assertIsNone(row["consent_basis_note"])
+            self.assertEqual(row["former_at"], "2001-02-03T04:05:06+00:00")
+            self.assertEqual(
+                connection.execute("SELECT MAX(version) FROM face_migrations").fetchone()[0],
+                5,
+            )
 
     def test_encryption_round_trips_and_rejects_wrong_keys_or_tampering(self) -> None:
         encrypted = FaceCrypto(b"a" * 32).encrypt(b"synthetic embedding", associated_data=b"person-1")
@@ -123,6 +168,7 @@ class FaceFoundationTests(unittest.TestCase):
         application.dependency_overrides[current_session] = lambda: actor
         with TestClient(application, base_url="http://testserver") as client:
             response = client.get("/api/faces/status")
+            audit_response = client.get("/api/faces/audit")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             set(response.json()), {"enabled", "model_id", "counts", "worker_state", "scan"}
@@ -134,11 +180,62 @@ class FaceFoundationTests(unittest.TestCase):
         })
         self.assertEqual(response.json()["worker_state"], "idle")
         self.assertEqual(response.json()["scan"]["state"], "idle")
+        self.assertEqual(audit_response.status_code, 200)
+        audit_event = audit_response.json()["events"][0]
+        self.assertEqual(audit_event["action"], "face_audit.viewed")
+        self.assertNotIn("details", audit_event)
         application.dependency_overrides[current_session] = lambda: AuthenticatedSession(
             "employee", "session", "EMPLOYEE", "", "", "", False
         )
         with TestClient(application, base_url="http://testserver") as client:
             self.assertEqual(client.get("/api/faces/status").status_code, 403)
+            self.assertEqual(client.get("/api/faces/audit").status_code, 403)
+
+    def test_kill_switch_route_requires_admin_csrf_and_disables_face_endpoints(self) -> None:
+        key = base64.b64encode(b"k" * 32).decode("ascii")
+        with patch.dict(os.environ, {
+            "IIHS_FACES_ENABLED": "true",
+            "IIHS_FACES_KEY": key,
+            "IIHS_FACES_DIR": str(self.root / "kill-route-face-data"),
+        }):
+            application = self.app()
+        admin = AuthenticatedSession("admin", "session", "ADMIN", "", "", "csrf-test", False)
+        application.dependency_overrides[active_session] = lambda: admin
+        application.dependency_overrides[current_session] = lambda: admin
+        headers = {"origin": "http://testserver", "x-csrf-token": "csrf-test"}
+        with TestClient(application, base_url="http://testserver") as client:
+            no_csrf = client.post(
+                "/api/faces/kill-switch",
+                json={"confirmation": "PURGE ALL FACE DATA"},
+            )
+            wrong_confirmation = client.post(
+                "/api/faces/kill-switch",
+                headers=headers,
+                json={"confirmation": "wrong"},
+            )
+            purged = client.post(
+                "/api/faces/kill-switch",
+                headers=headers,
+                json={"confirmation": "PURGE ALL FACE DATA"},
+            )
+            status = client.get("/api/faces/status")
+            blocked_people = client.get("/api/faces/people")
+            audit_response = client.get("/api/faces/audit")
+
+        self.assertEqual(no_csrf.status_code, 403)
+        self.assertEqual(wrong_confirmation.status_code, 422)
+        self.assertEqual(purged.status_code, 200)
+        self.assertFalse(status.json()["enabled"])
+        self.assertEqual(blocked_people.status_code, 503)
+        self.assertIn(
+            "face_kill_switch.activated",
+            {event["action"] for event in audit_response.json()["events"]},
+        )
+        reviewer = AuthenticatedSession("reviewer", "session", "REVIEWER", "", "", "", False)
+        application.dependency_overrides[active_session] = lambda: reviewer
+        application.dependency_overrides[current_session] = lambda: reviewer
+        with TestClient(application, base_url="http://testserver") as client:
+            self.assertEqual(client.get("/api/faces/people").status_code, 403)
 
     def test_fake_adapter_satisfies_model_adapter_contract(self) -> None:
         detection = DetectedFace((1.0, 2.0, 3.0, 4.0), (0.1, 0.2), 0.99)

@@ -81,6 +81,7 @@ def create_app(
             if face_service is not None:
                 face_service.initialize()
                 face_service.start_resume_in_background()
+                face_service.start_retention_purge_in_background()
             yield
         finally:
             if face_service is not None:

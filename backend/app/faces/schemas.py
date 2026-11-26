@@ -32,6 +32,7 @@ class EnrollmentPersonEdit(StrictFaceModel):
     consent_state: ConsentState = "unknown"
     consent_at: datetime | None = None
     notice_version: str | None = Field(default=None, max_length=64)
+    consent_basis_note: str | None = Field(default=None, max_length=500)
 
     @field_validator("email")
     @classmethod
@@ -52,6 +53,10 @@ class EnrollmentPersonEdit(StrictFaceModel):
     def normalize_rename(cls, value: str | None) -> str | None:
         return value.strip() if value else None
 
+    @field_validator("consent_basis_note")
+    @classmethod
+    def normalize_basis_note(cls, value: str | None) -> str | None:
+        return value.strip() if value else None
 
 class EnrollmentApplyRequest(StrictFaceModel):
     job_id: str = Field(min_length=32, max_length=32)
@@ -66,6 +71,7 @@ class PersonUpdateRequest(StrictFaceModel):
     consent_state: ConsentState | None = None
     consent_at: datetime | None = None
     notice_version: str | None = Field(default=None, max_length=64)
+    consent_basis_note: str | None = Field(default=None, max_length=500)
 
     @field_validator("display_name")
     @classmethod
@@ -85,6 +91,11 @@ class PersonUpdateRequest(StrictFaceModel):
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value):
             raise ValueError("email must be a valid email address")
         return value.casefold()
+
+    @field_validator("consent_basis_note")
+    @classmethod
+    def normalize_update_basis_note(cls, value: str | None) -> str | None:
+        return value.strip() if value else None
 
     @model_validator(mode="after")
     def require_change(self):
@@ -140,3 +151,12 @@ class CalibrationRequest(StrictFaceModel):
 
 class AutoAcceptRequest(StrictFaceModel):
     enabled: bool
+
+
+class RetentionPolicyRequest(StrictFaceModel):
+    former_employee_days: int | None = Field(default=None, ge=1, le=3650)
+    review_detection_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+class KillSwitchRequest(StrictFaceModel):
+    confirmation: str = Field(min_length=1, max_length=64)
