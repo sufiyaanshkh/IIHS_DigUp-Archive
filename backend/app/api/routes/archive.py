@@ -40,6 +40,7 @@ from app.engine.supervisor import (
     DigUpUnavailable,
     MediaForbidden,
     MediaNotFound,
+    MediaUnsupported,
 )
 from app.schemas.archive import (
     ArchiveListing, ArchiveSource, ArchiveFolder, ArchiveItem, BackfillRequest, CurrentChecksum, EnginePrewarmResponse, EngineReloadResponse, IndexingStatus,
@@ -910,9 +911,11 @@ async def media_preview(
         preview = await _adapter(request).render(handle, at=loc, pixels=pixels,
                                                  session_id=session.session_id)
     except MediaNotFound as exc:
-        raise HTTPException(status_code=415, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    except MediaUnsupported as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DigUpTimeout as exc:
@@ -938,6 +941,8 @@ async def video_frame(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    except MediaUnsupported as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DigUpTimeout as exc:

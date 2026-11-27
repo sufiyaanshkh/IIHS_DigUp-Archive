@@ -38,6 +38,10 @@ class MediaForbidden(PermissionError):
     pass
 
 
+class MediaUnsupported(RuntimeError):
+    pass
+
+
 @dataclass
 class MediaReference:
     path: Path
@@ -667,7 +671,11 @@ class DigUpAdapter:
         return self._handles.purge_expired()
 
     def media(self, handle: str, *, session_id: str) -> MediaReference:
-        record = self._handles.get(handle, session_id=session_id)
+        record = self._handles.get(
+            handle,
+            session_id=session_id,
+            ttl_seconds=self.settings.handle_ttl_seconds,
+        )
         if record is None:
             raise MediaNotFound("Search result handle expired or was not found")
         roots = self.settings.code_roots if record.code else self.settings.roots
@@ -721,10 +729,10 @@ class DigUpAdapter:
         media = self.media(handle, session_id=session_id)
         kind = str(media.hit.get("kind", ""))
         if frame_only and kind != "video":
-            raise MediaNotFound("Frame rendering is available for video results only")
+            raise MediaUnsupported("Frame rendering is available for video results only")
         render_kind = {"image": "image", "screenshot": "image", "pdf": "pdf", "video": "video"}.get(kind)
         if render_kind is None:
-            raise MediaNotFound("This media kind has no image preview")
+            raise MediaUnsupported("This media kind has no image preview")
         loc = at
         if loc is None:
             loc = float(media.hit.get("loc") or 0)

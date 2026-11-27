@@ -477,6 +477,213 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
             source = (backend_root / rel).read_text(encoding="utf-8")
             self.assertNotIn("_register_hit", source, f"{rel} should call public register_hits()")
 
+    def test_all_media_routes_return_404_for_unknown_expired_and_wrong_session(self) -> None:
+        _seed_user(self.db_path, "u1", "u1@example.org", role="ADMIN")
+        _seed_user(self.db_path, "u2", "u2@example.org", role="ADMIN")
+        photo = self.root / "sample.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+
+        faces_dir = self.base / "faces-404"
+        faces_key = base64.urlsafe_b64encode(b"z" * 32).decode("ascii")
+        settings = _settings()
+        eng = replace(_engine_settings(self.root, self.index_dir), handle_ttl_seconds=60)
+        env = {
+            "IIHS_FACES_ENABLED": "true",
+            "IIHS_FACES_DIR": str(faces_dir),
+            "IIHS_FACES_KEY": faces_key,
+        }
+
+        with patch.dict(os.environ, env, clear=False):
+            app = create_app(settings, str(self.db_path), engine_settings=eng, face_adapter=FakeAdapter())
+            with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+                db = connect(self.db_path)
+                cookie1 = create_session(db, "u1", settings)
+                cookie2 = create_session(db, "u2", settings)
+                db.commit()
+                db.close()
+                sid1, secret1 = cookie1.split(".", 1)
+                csrf1 = client.get("/auth/session", cookies={SESSION_COOKIE: cookie1}).headers["x-csrf-token"]
+                csrf2 = client.get("/auth/session", cookies={SESSION_COOKIE: cookie2}).headers["x-csrf-token"]
+
+                with patch("app.engine.supervisor.time.time", return_value=3_000_000.0):
+                    handle = app.state.digup.register_hits(
+                        [{"path": str(photo), "kind": "image", "info": {}}],
+                        sid1,
+                        session_secret=secret1,
+                    )[0]["id"]
+
+                def endpoints(h: str) -> list[tuple[str, str]]:
+                    return [
+                        ("GET", f"/api/media/{h}"),
+                        ("GET", f"/api/media/{h}/faces"),
+                        ("POST", f"/api/media/{h}/faces/p1/reject"),
+                        ("GET", f"/api/media/{h}/image-metadata"),
+                        ("GET", f"/api/media/{h}/checksum"),
+                        ("GET", f"/api/media/{h}/preview"),
+                        ("GET", f"/api/media/{h}/frame?at=0"),
+                        ("GET", f"/api/media/{h}/download"),
+                        ("GET", f"/api/media/{h}/stream"),
+                    ]
+
+                # 1. Unknown handle -> 404 on every route
+                for method, path in endpoints("unknown-handle-does-not-exist"):
+                    with self.subTest(case="unknown", method=method, path=path):
+                        resp = (
+                            client.post(
+                                path,
+                                cookies={SESSION_COOKIE: cookie1},
+                                headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": csrf1},
+                            )
+                            if method == "POST"
+                            else client.get(path, cookies={SESSION_COOKIE: cookie1})
+                        )
+                        self.assertEqual(resp.status_code, 404)
+
+                # 2. Wrong session -> 404 on every route
+                with patch("app.engine.handles.time.time", return_value=3_000_010.0):
+                    for method, path in endpoints(handle):
+                        with self.subTest(case="wrong_session", method=method, path=path):
+                            resp = (
+                                client.post(
+                                    path,
+                                    cookies={SESSION_COOKIE: cookie2},
+                                    headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": csrf2},
+                                )
+                                if method == "POST"
+                                else client.get(path, cookies={SESSION_COOKIE: cookie2})
+                            )
+                            self.assertEqual(resp.status_code, 404)
+
+                # 3. Expired handle -> 404 on every route
+                with patch("app.engine.handles.time.time", return_value=3_000_100.0):
+                    for method, path in endpoints(handle):
+                        with self.subTest(case="expired", method=method, path=path):
+                            resp = (
+                                client.post(
+                                    path,
+                                    cookies={SESSION_COOKIE: cookie1},
+                                    headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": csrf1},
+                                )
+                                if method == "POST"
+                                else client.get(path, cookies={SESSION_COOKIE: cookie1})
+                            )
+                            self.assertEqual(resp.status_code, 404)
+
+    def test_preview_and_frame_return_415_only_for_unsupported_kinds(self) -> None:
+        _seed_user(self.db_path, "u1", "u1@example.org", role="ADMIN")
+        audio = self.root / "clip.mp3"
+        audio.write_bytes(b"ID3audio")
+        photo = self.root / "still.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        settings = _settings()
+        eng = _engine_settings(self.root, self.index_dir)
+
+        app = create_app(settings, str(self.db_path), engine_settings=eng)
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            db = connect(self.db_path)
+            cookie = create_session(db, "u1", settings)
+            db.commit()
+            db.close()
+            sid, secret = cookie.split(".", 1)
+
+            registered = app.state.digup.register_hits(
+                [
+                    {"path": str(audio), "kind": "audio", "info": {}},
+                    {"path": str(photo), "kind": "image", "info": {}},
+                ],
+                sid,
+                session_secret=secret,
+            )
+            audio_handle = registered[0]["id"]
+            photo_handle = registered[1]["id"]
+
+            self.assertEqual(
+                client.get(f"/api/media/{audio_handle}/preview", cookies={SESSION_COOKIE: cookie}).status_code,
+                415,
+            )
+            self.assertEqual(
+                client.get(f"/api/media/{photo_handle}/frame?at=0", cookies={SESSION_COOKIE: cookie}).status_code,
+                415,
+            )
+            self.assertEqual(
+                client.get("/api/media/nonexistent/preview", cookies={SESSION_COOKIE: cookie}).status_code,
+                404,
+            )
+
+    def test_sliding_ttl_throttled_and_capped_at_24h(self) -> None:
+        photo = self.root / "sliding.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        eng = replace(_engine_settings(self.root, self.index_dir), handle_ttl_seconds=1800)
+        adapter = DigUpAdapter(eng, handle_db_path=self.db_path)
+        try:
+            t0 = 4_000_000.0
+            with patch("app.engine.supervisor.time.time", return_value=t0):
+                handle = adapter.register_hits(
+                    [{"path": str(photo), "kind": "image", "info": {}}],
+                    "sess-slide",
+                    session_secret="secret-slide",
+                )[0]["id"]
+
+            def db_expires() -> float:
+                db = connect(self.db_path)
+                try:
+                    return float(
+                        db.execute("SELECT expires_at FROM media_handles WHERE id = ?", (handle,)).fetchone()[0]
+                    )
+                finally:
+                    db.close()
+
+            self.assertEqual(db_expires(), t0 + 1800.0)
+
+            # Read when >= 50% TTL remains (remaining=1300 >= 900): must NOT write to SQLite
+            with patch("app.engine.handles.time.time", return_value=t0 + 500.0), \
+                    patch.object(adapter._handles, "_open", wraps=adapter._handles._open) as open_spy:
+                adapter.media(handle, session_id="sess-slide")
+                open_spy.assert_not_called()
+            self.assertEqual(db_expires(), t0 + 1800.0)
+
+            # Read when < 50% TTL remains (remaining=800 < 900): extends to now + 1800
+            with patch("app.engine.handles.time.time", return_value=t0 + 1000.0):
+                ref = adapter.media(handle, session_id="sess-slide")
+                self.assertEqual(ref.expires_at, t0 + 2800.0)
+            self.assertEqual(db_expires(), t0 + 2800.0)
+
+            # Subsequent read with >= 50% TTL remaining (remaining=1700 >= 900): must NOT write
+            with patch("app.engine.handles.time.time", return_value=t0 + 1100.0), \
+                    patch.object(adapter._handles, "_open", wraps=adapter._handles._open) as open_spy:
+                adapter.media(handle, session_id="sess-slide")
+                open_spy.assert_not_called()
+            self.assertEqual(db_expires(), t0 + 2800.0)
+
+            # Advance near the 24h ceiling (created_at + 86400)
+            max_cap = t0 + 86400.0
+            db = connect(self.db_path)
+            try:
+                db.execute("UPDATE media_handles SET expires_at = ? WHERE id = ?", (max_cap - 500.0, handle))
+            finally:
+                db.close()
+            adapter._handles.clear_lru()
+
+            # Read at max_cap - 600 (remaining=100 < 900): extends only to max_cap, not max_cap + 1200
+            with patch("app.engine.handles.time.time", return_value=max_cap - 600.0):
+                ref = adapter.media(handle, session_id="sess-slide")
+                self.assertEqual(ref.expires_at, max_cap)
+            self.assertEqual(db_expires(), max_cap)
+
+            # Already at 24h cap (remaining=200 < 900): must NOT write
+            with patch("app.engine.handles.time.time", return_value=max_cap - 200.0), \
+                    patch.object(adapter._handles, "_open", wraps=adapter._handles._open) as open_spy:
+                adapter.media(handle, session_id="sess-slide")
+                open_spy.assert_not_called()
+            self.assertEqual(db_expires(), max_cap)
+
+            # Past 24h cap -> expired
+            with patch("app.engine.handles.time.time", return_value=max_cap + 1.0):
+                with self.assertRaises(MediaNotFound):
+                    adapter.media(handle, session_id="sess-slide")
+        finally:
+            adapter._handles.close()
+
 
 if __name__ == "__main__":
     unittest.main()

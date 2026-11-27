@@ -15,6 +15,8 @@ from typing import Any
 
 from app.auth.database import connect
 
+MAX_HANDLE_LIFETIME_SECONDS = 86400
+
 _IN_MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS media_handles (
     id TEXT PRIMARY KEY,
@@ -180,7 +182,28 @@ class MediaHandleStore:
             if should_close:
                 conn.close()
 
-    def get(self, handle: str, *, session_id: str) -> StoredHandle | None:
+    def _maybe_extend_expiry(self, record: StoredHandle, *, now: float, ttl_seconds: int | None) -> None:
+        if ttl_seconds is None or ttl_seconds <= 0:
+            return
+        remaining = record.expires_at - now
+        if remaining >= ttl_seconds / 2:
+            return
+        max_expires = record.created_at + MAX_HANDLE_LIFETIME_SECONDS
+        new_expires = min(now + ttl_seconds, max_expires)
+        if new_expires <= record.expires_at:
+            return
+        conn, should_close = self._open()
+        try:
+            conn.execute(
+                "UPDATE media_handles SET expires_at = ? WHERE id = ?",
+                (new_expires, record.id),
+            )
+        finally:
+            if should_close:
+                conn.close()
+        record.expires_at = new_expires
+
+    def get(self, handle: str, *, session_id: str, ttl_seconds: int | None = None) -> StoredHandle | None:
         now = time.time()
         with self._lock:
             cached = self._lru.get(handle)
@@ -191,6 +214,7 @@ class MediaHandleStore:
                     return None
                 if not secrets.compare_digest(cached.session_id, session_id):
                     return None
+                self._maybe_extend_expiry(cached, now=now, ttl_seconds=ttl_seconds)
                 self._lru.move_to_end(handle)
                 return cached
 
@@ -233,6 +257,7 @@ class MediaHandleStore:
             expires_at=float(row["expires_at"]),
         )
         with self._lock:
+            self._maybe_extend_expiry(record, now=now, ttl_seconds=ttl_seconds)
             self._lru_put(record)
         return record
 
