@@ -238,6 +238,26 @@ class AuthenticationTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_write_origin_must_be_configured_frontend_origin_not_backend_address(self) -> None:
+        self.user()
+        settings = Settings(None, None, None, None, 43200, True, "http://127.0.0.1:3000")
+        app = create_app(settings, self.db_path)
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            db = connect(self.db_path)
+            cookie = create_session(db, "u1", settings)
+            db.commit()
+            db.close()
+            csrf = client.get("/auth/session", cookies={SESSION_COOKIE: cookie}).headers["x-csrf-token"]
+            backend_origin = client.post("/auth/logout", cookies={SESSION_COOKIE: cookie},
+                                         headers={"origin": "http://127.0.0.1:8000", "x-csrf-token": csrf})
+            stale_token = client.post("/auth/logout", cookies={SESSION_COOKIE: cookie},
+                                      headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": "stale"})
+            frontend = client.post("/auth/logout", cookies={SESSION_COOKIE: cookie},
+                                   headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": csrf})
+        self.assertEqual(backend_origin.status_code, 403)
+        self.assertEqual(stale_token.status_code, 403)
+        self.assertEqual(frontend.status_code, 204)
+
     def test_inactive_user_cannot_load_session_and_logout_revokes_active_session(self) -> None:
         self.user()
         db = connect(self.db_path)
