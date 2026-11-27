@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.core.engine_config import EngineSettings
-from app.engine.handles import MediaHandleStore, StoredHandle, root_identifier
+from app.engine.handles import MediaHandleStore, StoredHandle, root_identifier, stable_handle_id
 
 log = logging.getLogger(__name__)
 
@@ -472,13 +472,16 @@ class DigUpAdapter:
         return summaries
 
     async def search(self, query: str, kinds: list[str] | None, mode: str, limit: int,
-                     *, session_id: str, code: bool = False, prefix_last: bool = False) -> dict[str, Any]:
+                     *, session_id: str, session_secret: str | None = None,
+                     code: bool = False, prefix_last: bool = False) -> dict[str, Any]:
         response = await self.search_candidates(
             query, kinds, mode, limit, session_id=session_id,
             code=code, prefix_last=prefix_last,
         )
         raw_hits = response.get("hits", [])
-        registered = self.register_hits(raw_hits, session_id, code=code)
+        registered = self.register_hits(
+            raw_hits, session_id, session_secret=session_secret, code=code,
+        )
         hits = []
         strong = 0
         for index, safe in enumerate(registered):
@@ -511,6 +514,7 @@ class DigUpAdapter:
         hits: list[dict[str, Any]],
         session_id: str,
         *,
+        session_secret: str | None = None,
         code: bool = False,
         root_hint: Path | None = None,
         archive: bool = False,
@@ -518,6 +522,7 @@ class DigUpAdapter:
         """Validate hits and persist their handles in a single batch transaction."""
         results: list[dict[str, Any] | None] = [None] * len(hits)
         records: list[StoredHandle] = []
+        hmac_key = session_secret or session_id
         now = time.time()
         expires_at = now + self.settings.handle_ttl_seconds
         roots = self.settings.code_roots if code else self.settings.roots
@@ -559,7 +564,6 @@ class DigUpAdapter:
             except (OSError, ValueError):
                 continue
 
-            handle = secrets.token_urlsafe(24)
             info = hit.get("info") if isinstance(hit.get("info"), dict) else {}
             kind = str(hit.get("kind", "doc"))
             segment = str(hit.get("segment", "name"))
@@ -569,6 +573,21 @@ class DigUpAdapter:
             loc_end = hit.get("loc_end")
             loc_val = float(loc) if isinstance(loc, (int, float)) and not isinstance(loc, bool) else None
             loc_end_val = float(loc_end) if isinstance(loc_end, (int, float)) and not isinstance(loc_end, bool) else None
+            r_id = root_identifier(root)
+            rel_posix = relative.as_posix()
+            handle = stable_handle_id(
+                hmac_key,
+                root_id=r_id,
+                relative_path=rel_posix,
+                file_size=file_stat.st_size,
+                mtime_ns=file_stat.st_mtime_ns,
+                kind=kind,
+                segment_id=segment_id,
+                loc=loc_val,
+                loc_end=loc_end_val,
+                code=code,
+                archive=archive,
+            )
             display_hit = {
                 "kind": kind,
                 "segment": segment,
@@ -583,8 +602,8 @@ class DigUpAdapter:
                 StoredHandle(
                     id=handle,
                     session_id=session_id,
-                    root_id=root_identifier(root),
-                    relative_path=relative.as_posix(),
+                    root_id=r_id,
+                    relative_path=rel_posix,
                     file_size=file_stat.st_size,
                     mtime_ns=file_stat.st_mtime_ns,
                     kind=kind,
@@ -631,9 +650,12 @@ class DigUpAdapter:
             self._handles.register_batch(records)
         return results
 
-    def _register_hit(self, hit: dict[str, Any], session_id: str, *, code: bool = False,
-                      root_hint: Path | None = None, archive: bool = False) -> dict[str, Any] | None:
-        return self.register_hits([hit], session_id, code=code, root_hint=root_hint, archive=archive)[0]
+    def _register_hit(self, hit: dict[str, Any], session_id: str, *, session_secret: str | None = None,
+                      code: bool = False, root_hint: Path | None = None, archive: bool = False) -> dict[str, Any] | None:
+        return self.register_hits(
+            [hit], session_id, session_secret=session_secret, code=code,
+            root_hint=root_hint, archive=archive,
+        )[0]
 
     def _expire_handles(self, force: bool = False) -> None:
         self._handles.purge_expired()

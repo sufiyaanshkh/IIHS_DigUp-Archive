@@ -134,7 +134,9 @@ async def search(body: SearchRequest, request: Request,
         return await _person_search(body, request, session)
     try:
         return await _adapter(request).search(body.query.strip(), body.kinds, body.mode, body.limit,
-                                              session_id=session.session_id, code=body.scope == "code",
+                                              session_id=session.session_id,
+                                              session_secret=session.session_secret or session.session_id,
+                                              code=body.scope == "code",
                                               prefix_last=body.prefix_last)
     except DigUpTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -215,7 +217,9 @@ async def _text_search_without_people(
     try:
         response = await adapter.search(
             body.query, body.kinds, body.mode, body.limit,
-            session_id=session.session_id, prefix_last=body.prefix_last,
+            session_id=session.session_id,
+            session_secret=session.session_secret or session.session_id,
+            prefix_last=body.prefix_last,
         )
     except DigUpTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
@@ -273,6 +277,7 @@ async def _text_person_search(
             registered = adapter.register_hits(
                 [entry[1] for entry in matched_entries],
                 session.session_id,
+                session_secret=session.session_secret or session.session_id,
             )
             hits = []
             strong = 0
@@ -356,7 +361,11 @@ def _person_gallery(
         }
         for appearance in current
     ]
-    registered = adapter.register_hits(raw_hits, session.session_id)
+    registered = adapter.register_hits(
+        raw_hits,
+        session.session_id,
+        session_secret=session.session_secret or session.session_id,
+    )
     hits = []
     facets: Counter[tuple[str, str]] = Counter()
     for appearance, safe in zip(current, registered):
@@ -515,7 +524,13 @@ def browse_archive(
     selected_rows.sort(key=sort_key, reverse=direction == "desc")
     page_rows = selected_rows[offset:offset + limit]
     adapter = _adapter(request)
-    registered = adapter.register_hits(page_rows, session.session_id, root_hint=root, archive=True)
+    registered = adapter.register_hits(
+        page_rows,
+        session.session_id,
+        session_secret=session.session_secret or session.session_id,
+        root_hint=root,
+        archive=True,
+    )
     items: list[ArchiveItem] = []
     for row, safe in zip(page_rows, registered):
         if safe is None:
@@ -667,7 +682,7 @@ def media_metadata(handle: str, request: Request, response: Response,
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     hit = reference.hit
     info = hit.get("info") if isinstance(hit.get("info"), dict) else {}
     source_relative_path = None
@@ -738,7 +753,7 @@ def media_faces(
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     except OSError as exc:
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
 
@@ -784,7 +799,7 @@ def reject_media_person_match(
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     except OSError as exc:
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
 
@@ -801,7 +816,7 @@ def image_media_metadata(
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     kind = reference.hit.get("kind")
     if kind not in ("image", "screenshot", "video"):
         raise HTTPException(status_code=415, detail="Photography metadata is available for image and video results only")
@@ -834,7 +849,7 @@ def media_checksum(handle: str, request: Request, response: Response,
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     if reference.hit.get("kind") not in ("image", "screenshot", "video"):
         raise HTTPException(status_code=415, detail="Checksum is available for image and video results only")
     if not _checksum_slots.acquire(blocking=False):
@@ -897,7 +912,7 @@ async def media_preview(
     except MediaNotFound as exc:
         raise HTTPException(status_code=415, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DigUpTimeout as exc:
@@ -922,7 +937,7 @@ async def video_frame(
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except DigUpTimeout as exc:
@@ -940,7 +955,7 @@ def media_download(handle: str, request: Request,
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     return FileResponse(
         reference.path,
         filename=reference.path.name,
@@ -958,7 +973,7 @@ def media_stream(handle: str, request: Request,
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     kind = reference.hit.get("kind")
     if kind not in ("audio", "video"):
         raise HTTPException(status_code=415, detail="Playback is available for audio and video results only")

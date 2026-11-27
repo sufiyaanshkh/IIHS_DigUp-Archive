@@ -611,9 +611,9 @@ class ArchiveContractTests(unittest.TestCase):
             self.assertEqual(response.headers["x-content-type-options"], "nosniff")
             self.assertEqual(client.get(url, headers={"x-test-session": "owner", "range": "bytes=999-"}).status_code, 416)
             adapter.settings = replace(adapter.settings, excluded_extensions=("mp4",))
-            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 403)
+            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 404)
             adapter.settings = replace(adapter.settings, excluded_extensions=(), roots=())
-            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 403)
+            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 404)
             adapter.settings = replace(adapter.settings, roots=(self.root,))
             image = adapter._register_hit({"path": str(video), "kind": "image", "info": {}}, "owner")
             self.assertEqual(client.get(f"/api/media/{image['id']}/stream",

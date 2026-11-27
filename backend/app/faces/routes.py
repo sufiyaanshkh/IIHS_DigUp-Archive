@@ -184,7 +184,11 @@ def create_router(service: FaceService) -> APIRouter:
                     "size": appearance["size"],
                 }
             )
-        registered = adapter.register_hits(raw_hits, actor.session_id)
+        registered = adapter.register_hits(
+            raw_hits,
+            actor.session_id,
+            session_secret=actor.session_secret or actor.session_id,
+        )
         detections = []
         for (appearance, bbox, frame_ms), hit in zip(valid_entries, registered):
             if hit is None:

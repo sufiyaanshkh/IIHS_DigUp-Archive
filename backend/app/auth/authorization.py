@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hmac
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Depends, HTTPException, Request
 
@@ -19,6 +19,7 @@ class AuthenticatedSession:
     display_name: str
     csrf: str
     must_change_password: bool
+    session_secret: str = field(default="", repr=False)
 
 
 def active_session(request: Request, connection: sqlite3.Connection = Depends(get_db)) -> AuthenticatedSession:
@@ -38,6 +39,7 @@ def session_from_connection(request: Request, connection: sqlite3.Connection) ->
         display_name=user["display_name"],
         csrf=csrf_token(secret),
         must_change_password=bool(user["must_change_password"]),
+        session_secret=secret,
     )
     request.state.authenticated_session = session
     return session

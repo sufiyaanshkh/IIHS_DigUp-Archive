@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +19,11 @@ from app.auth.sessions import SESSION_COOKIE, create_session, load_session, utc_
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.engine.supervisor import DigUpAdapter, MediaNotFound
+from app.faces.adapter import FakeAdapter
+from app.faces.config import FacesConfig
+from app.faces.db import connect as faces_connect, initialize as init_faces_db
+from app.faces.models import load_manifest
+from app.faces.scanner import source_root_id
 from app.main import create_app
 
 
@@ -45,6 +54,29 @@ def _seed_user(db_path: Path, user_id: str = "u1", email: str = "u1@example.org"
         db.close()
 
 
+def _create_disposable_digup_index(index_dir: Path, file_path: Path, kind: str = "image") -> None:
+    index_dir.mkdir(parents=True, exist_ok=True)
+    db_file = index_dir / "index.sqlite"
+    st = file_path.stat()
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("PRAGMA user_version = 5")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS files ("
+            "id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, "
+            "size INTEGER NOT NULL, mtime REAL NOT NULL, inode INTEGER NOT NULL, "
+            "device INTEGER NOT NULL, state TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO files(path, kind, size, mtime, inode, device, state) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'done')",
+            (str(file_path.resolve()), kind, st.st_size, st.st_mtime, st.st_ino, st.st_dev),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class MediaHandlesPhase1Tests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -59,13 +91,15 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_migration_idempotency_and_wal_mode(self) -> None:
+    def test_migration_idempotency_and_pragmas(self) -> None:
         migrate(self.db_path)
         migrate(self.db_path)
         db = connect(self.db_path)
         try:
             mode = db.execute("PRAGMA journal_mode").fetchone()[0]
             self.assertEqual(str(mode).lower(), "wal")
+            sync_mode = db.execute("PRAGMA synchronous").fetchone()[0]
+            self.assertEqual(int(sync_mode), 1)  # NORMAL = 1
             rows = db.execute(
                 "SELECT version FROM schema_migrations WHERE version = '004_media_handles.sql'"
             ).fetchall()
@@ -104,9 +138,11 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
                     "info": {"pages": "10"},
                 }],
                 "sess-1",
+                session_secret="secret-1",
             )
             self.assertEqual(len(registered), 1)
             handle = registered[0]["id"]
+            self.assertEqual(len(handle), 32)
             self.assertEqual(registered[0]["excerpt"], secret_excerpt)
         finally:
             adapter._handles.close()
@@ -125,6 +161,94 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_stable_handle_id_upsert_and_cross_session_isolation(self) -> None:
+        photo = self.root / "stable.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        adapter = DigUpAdapter(_engine_settings(self.root, self.index_dir), handle_db_path=self.db_path)
+        try:
+            raw = {"path": str(photo), "kind": "image", "segment_id": 7, "loc": 0, "info": {}}
+            with patch("app.engine.supervisor.time.time", return_value=1_000_000.0):
+                first = adapter.register_hits([raw], "sess-a", session_secret="secret-a")[0]
+            with patch("app.engine.supervisor.time.time", return_value=1_000_500.0):
+                second = adapter.register_hits([raw], "sess-a", session_secret="secret-a")[0]
+            with patch("app.engine.supervisor.time.time", return_value=1_000_500.0):
+                other = adapter.register_hits([raw], "sess-b", session_secret="secret-b")[0]
+
+            self.assertEqual(first["id"], second["id"])
+            self.assertEqual(len(first["id"]), 32)
+            self.assertNotIn("stable.jpg", first["id"])
+            self.assertNotEqual(first["id"], other["id"])
+
+            db = connect(self.db_path)
+            try:
+                rows_a = db.execute(
+                    "SELECT created_at, expires_at FROM media_handles WHERE session_id = 'sess-a'"
+                ).fetchall()
+                self.assertEqual(len(rows_a), 1)
+                self.assertEqual(rows_a[0]["created_at"], 1_000_000.0)
+                self.assertEqual(rows_a[0]["expires_at"], 1_000_500.0 + adapter.settings.handle_ttl_seconds)
+            finally:
+                db.close()
+
+            with patch("app.engine.handles.time.time", return_value=1_000_600.0):
+                self.assertEqual(adapter.media(first["id"], session_id="sess-a").path, photo.resolve())
+                with self.assertRaises(MediaNotFound):
+                    adapter.media(first["id"], session_id="sess-b")
+        finally:
+            adapter._handles.close()
+
+    def test_removed_root_or_new_exclusion_returns_404_for_existing_handle(self) -> None:
+        _seed_user(self.db_path, "u1", "u1@example.org")
+        subdir = self.root / "restricted"
+        subdir.mkdir()
+        photo = subdir / "item.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        settings = _settings()
+        eng = _engine_settings(self.root, self.index_dir)
+
+        app = create_app(settings, str(self.db_path), engine_settings=eng)
+        with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+            db = connect(self.db_path)
+            cookie = create_session(db, "u1", settings)
+            db.commit()
+            db.close()
+            sid, secret = cookie.split(".", 1)
+
+            handle = app.state.digup.register_hits(
+                [{"path": str(photo), "kind": "image", "info": {}}],
+                sid,
+                session_secret=secret,
+            )[0]["id"]
+            self.assertEqual(client.get(f"/api/media/{handle}", cookies={SESSION_COOKIE: cookie}).status_code, 200)
+
+            # New exclusion makes existing handle return 404
+            app.state.digup.settings = replace(app.state.digup.settings, excluded_folders=(subdir,))
+            self.assertEqual(client.get(f"/api/media/{handle}", cookies={SESSION_COOKIE: cookie}).status_code, 404)
+
+            # Removing the root makes existing handle return 404
+            app.state.digup.settings = replace(app.state.digup.settings, roots=(), excluded_folders=())
+            self.assertEqual(client.get(f"/api/media/{handle}", cookies={SESSION_COOKIE: cookie}).status_code, 404)
+
+    def test_lru_entry_respects_expires_at(self) -> None:
+        photo = self.root / "ttl.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        eng = replace(_engine_settings(self.root, self.index_dir), handle_ttl_seconds=60)
+        adapter = DigUpAdapter(eng, handle_db_path=self.db_path)
+        try:
+            with patch("app.engine.supervisor.time.time", return_value=2_000_000.0):
+                handle = adapter.register_hits(
+                    [{"path": str(photo), "kind": "image", "info": {}}],
+                    "sess-ttl",
+                    session_secret="secret-ttl",
+                )[0]["id"]
+            # Handle is warm in the LRU; reading past expires_at must fail and evict it
+            with patch("app.engine.handles.time.time", return_value=2_000_061.0):
+                with self.assertRaises(MediaNotFound):
+                    adapter.media(handle, session_id="sess-ttl")
+            self.assertNotIn(handle, adapter._handles._lru)
+        finally:
+            adapter._handles.close()
+
     def test_handle_survives_restart_and_two_adapters_share_db(self) -> None:
         photo = self.root / "photo.jpg"
         photo.write_bytes(b"\xff\xd8\xff\xd9")
@@ -134,7 +258,11 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
         worker_a = DigUpAdapter(eng, handle_db_path=self.db_path)
         worker_b = DigUpAdapter(eng, handle_db_path=self.db_path)
         try:
-            hit = worker_a.register_hits([{"path": str(photo), "kind": "image", "info": {}}], "sess-owner")[0]
+            hit = worker_a.register_hits(
+                [{"path": str(photo), "kind": "image", "info": {}}],
+                "sess-owner",
+                session_secret="secret-owner",
+            )[0]
             self.assertIsNotNone(hit)
             handle = hit["id"]
 
@@ -162,11 +290,14 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
         adapter = DigUpAdapter(_engine_settings(self.root, self.index_dir), handle_db_path=self.db_path)
         try:
             all_handles: list[str] = []
-            batch = [{"path": str(photo), "kind": "image", "info": {}} for _ in range(100)]
-            for _ in range(50):
-                registered = adapter.register_hits(batch, "sess-bulk")
+            for batch_idx in range(50):
+                batch = [
+                    {"path": str(photo), "kind": "image", "segment_id": batch_idx * 100 + i, "info": {}}
+                    for i in range(100)
+                ]
+                registered = adapter.register_hits(batch, "sess-bulk", session_secret="secret-bulk")
                 all_handles.extend(item["id"] for item in registered if item is not None)
-            self.assertEqual(len(all_handles), 5000)
+            self.assertEqual(len(set(all_handles)), 5000)
             # First handle (evicted from 512-entry LRU) and last handle must both resolve
             self.assertEqual(adapter.media(all_handles[0], session_id="sess-bulk").path, photo.resolve())
             self.assertEqual(adapter.media(all_handles[2500], session_id="sess-bulk").path, photo.resolve())
@@ -187,9 +318,13 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
             cookie = create_session(db, "u1", settings)
             db.commit()
             db.close()
-            sid = cookie.split(".", 1)[0]
+            sid, secret = cookie.split(".", 1)
 
-            registered = app.state.digup.register_hits([{"path": str(photo), "kind": "image", "info": {}}], sid)
+            registered = app.state.digup.register_hits(
+                [{"path": str(photo), "kind": "image", "info": {}}],
+                sid,
+                session_secret=secret,
+            )
             handle = registered[0]["id"]
             self.assertEqual(client.get(f"/api/media/{handle}", cookies={SESSION_COOKIE: cookie}).status_code, 200)
 
@@ -210,16 +345,20 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
             with self.assertRaises(MediaNotFound):
                 app.state.digup.media(handle, session_id=sid)
 
-            # Session expiry cleanup on load_session and purge_expired_handles
+            # Session expiry cleanup on load_session
             db = connect(self.db_path)
             cookie2 = create_session(db, "u1", settings)
-            sid2 = cookie2.split(".", 1)[0]
+            sid2, secret2 = cookie2.split(".", 1)
             expired_iso = utc_iso(datetime.now(timezone.utc) - timedelta(minutes=5))
             db.execute("UPDATE sessions SET expires_at = ? WHERE id = ?", (expired_iso, sid2))
             db.commit()
             db.close()
 
-            registered2 = app.state.digup.register_hits([{"path": str(photo), "kind": "image", "info": {}}], sid2)
+            registered2 = app.state.digup.register_hits(
+                [{"path": str(photo), "kind": "image", "info": {}}],
+                sid2,
+                session_secret=secret2,
+            )
             self.assertIsNotNone(registered2[0])
 
             db = connect(self.db_path)
@@ -229,6 +368,108 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
                 self.assertEqual(remaining2, 0)
             finally:
                 db.close()
+
+    def test_faces_endpoints_work_across_restart(self) -> None:
+        _seed_user(self.db_path, "u1", "u1@example.org", role="ADMIN")
+        photo = self.root / "group.jpg"
+        photo.write_bytes(b"\xff\xd8\xff\xd9")
+        st = photo.stat()
+        _create_disposable_digup_index(self.index_dir, photo, kind="image")
+
+        faces_dir = self.base / "faces"
+        faces_key = base64.urlsafe_b64encode(b"k" * 32).decode("ascii")
+        faces_cfg = FacesConfig(
+            data_dir=faces_dir.resolve(),
+            model_dir=(faces_dir / "models").resolve(),
+            encryption_key=b"k" * 32,
+        )
+        init_faces_db(faces_cfg)
+        now = utc_iso()
+        with faces_connect(faces_cfg) as fdb:
+            fdb.execute(
+                "INSERT INTO people(id, display_name, normalized_name, status, consent_state, created_at) "
+                "VALUES ('p1', 'Priya Sharma', 'priya sharma', 'active', 'consented', ?)",
+                (now,),
+            )
+            fdb.execute(
+                "INSERT INTO media_files(id, root_id, relative_path, size, mtime_ns, kind, pipeline_version, scanned_at, status) "
+                "VALUES ('m1', ?, 'group.jpg', ?, ?, 'image', '1', ?, 'done')",
+                (source_root_id(self.root.resolve()), st.st_size, st.st_mtime_ns, now),
+            )
+            model_id = load_manifest()["model_id"]
+            fdb.execute(
+                "INSERT INTO detections(id, media_id, frame_ms, bbox, det_score, quality, person_id, match_score, runner_up_score, status, model_id, created_at) "
+                "VALUES ('d-auto', 'm1', NULL, ?, 0.95, 0.9, 'p1', 0.85, 0.2, 'confirmed', ?, ?)",
+                (json.dumps([0.1, 0.1, 0.3, 0.3]), model_id, now),
+            )
+            fdb.execute(
+                "INSERT INTO detections(id, media_id, frame_ms, bbox, det_score, quality, person_id, match_score, runner_up_score, status, model_id, created_at) "
+                "VALUES ('d-rev', 'm1', NULL, ?, 0.92, 0.85, 'p1', 0.55, 0.45, 'review', ?, ?)",
+                (json.dumps([0.5, 0.1, 0.2, 0.2]), model_id, now),
+            )
+            fdb.execute(
+                "INSERT INTO review(id, detection_id, proposed_person_id, status, created_at, updated_at) "
+                "VALUES ('d-rev', 'd-rev', 'p1', 'open', ?, ?)",
+                (now, now),
+            )
+            fdb.commit()
+
+        settings = _settings()
+        eng = _engine_settings(self.root, self.index_dir)
+        env = {
+            "IIHS_FACES_ENABLED": "true",
+            "IIHS_FACES_DIR": str(faces_dir),
+            "IIHS_FACES_KEY": faces_key,
+        }
+
+        with patch.dict(os.environ, env, clear=False):
+            app1 = create_app(settings, str(self.db_path), engine_settings=eng, face_adapter=FakeAdapter())
+            with TestClient(app1, base_url="http://127.0.0.1:8000") as client1:
+                db = connect(self.db_path)
+                cookie = create_session(db, "u1", settings)
+                db.commit()
+                db.close()
+
+                # Person-only gallery mints persistent handle
+                gallery = client1.post(
+                    "/api/search",
+                    json={"query": "", "people": ["p1"]},
+                    cookies={SESSION_COOKIE: cookie},
+                )
+                self.assertEqual(gallery.status_code, 200)
+                handle = gallery.json()["hits"][0]["id"]
+
+                # Review queue also mints persistent handle
+                review1 = client1.get("/api/faces/review", cookies={SESSION_COOKIE: cookie})
+                self.assertEqual(review1.status_code, 200)
+                review_media_id = review1.json()["detections"][0]["media_id"]
+
+            # Restart with fresh FastAPI app on same DBs
+            app2 = create_app(settings, str(self.db_path), engine_settings=eng, face_adapter=FakeAdapter())
+            with TestClient(app2, base_url="http://127.0.0.1:8000") as client2:
+                # /api/media/{handle}/faces works across restart
+                faces_resp = client2.get(f"/api/media/{handle}/faces", cookies={SESSION_COOKIE: cookie})
+                self.assertEqual(faces_resp.status_code, 200)
+                self.assertEqual(faces_resp.json()["faces"][0]["person_id"], "p1")
+
+                # Review handle from before restart resolves after restart
+                review_meta = client2.get(f"/api/media/{review_media_id}", cookies={SESSION_COOKIE: cookie})
+                self.assertEqual(review_meta.status_code, 200)
+
+                # /api/faces/review works after restart and returns same stable handle
+                review2 = client2.get("/api/faces/review", cookies={SESSION_COOKIE: cookie})
+                self.assertEqual(review2.status_code, 200)
+                self.assertEqual(review2.json()["detections"][0]["media_id"], review_media_id)
+
+                # /api/media/{handle}/faces/{person_id}/reject works across restart
+                csrf = client2.get("/auth/session", cookies={SESSION_COOKIE: cookie}).headers["x-csrf-token"]
+                reject_resp = client2.post(
+                    f"/api/media/{handle}/faces/p1/reject",
+                    cookies={SESSION_COOKIE: cookie},
+                    headers={"origin": "http://127.0.0.1:3000", "x-csrf-token": csrf},
+                )
+                self.assertEqual(reject_resp.status_code, 200)
+                self.assertTrue(reject_resp.json()["rejected"])
 
     def test_routes_do_not_call_private_register_hit(self) -> None:
         backend_root = Path(__file__).resolve().parents[1] / "app"

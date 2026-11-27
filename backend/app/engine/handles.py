@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import secrets
 import sqlite3
 import threading
@@ -39,6 +41,41 @@ CREATE INDEX IF NOT EXISTS idx_media_handles_expires_at ON media_handles(expires
 def root_identifier(root: Path) -> str:
     """Stable opaque identifier for a resolved root directory (never exposes absolute paths)."""
     return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:32]
+
+
+def stable_handle_id(
+    session_secret: str,
+    *,
+    root_id: str,
+    relative_path: str,
+    file_size: int,
+    mtime_ns: int,
+    kind: str,
+    segment_id: int | None,
+    loc: float | None,
+    loc_end: float | None,
+    code: bool,
+    archive: bool,
+) -> str:
+    """Deterministic, opaque, session-bound handle ID (32 base64url chars of HMAC-SHA256)."""
+    payload = "|".join((
+        root_id,
+        relative_path,
+        str(file_size),
+        str(mtime_ns),
+        kind,
+        "" if segment_id is None else str(segment_id),
+        "" if loc is None else repr(float(loc)),
+        "" if loc_end is None else repr(float(loc_end)),
+        "1" if code else "0",
+        "1" if archive else "0",
+    ))
+    digest = hmac.new(
+        session_secret.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii")[:32]
 
 
 @dataclass
@@ -122,7 +159,10 @@ class MediaHandleStore:
                         "id, session_id, root_id, relative_path, file_size, mtime_ns, "
                         "kind, segment_id, loc, loc_end, code, archive, index_generation, "
                         "created_at, expires_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "index_generation = excluded.index_generation, "
+                        "expires_at = MAX(media_handles.expires_at, excluded.expires_at)",
                         rows,
                     )
                     conn.commit()
@@ -131,6 +171,10 @@ class MediaHandleStore:
                         conn.rollback()
                     raise
                 for record in records:
+                    existing = self._lru.get(record.id)
+                    if existing is not None:
+                        record.created_at = existing.created_at
+                        record.expires_at = max(existing.expires_at, record.expires_at)
                     self._lru_put(record)
         finally:
             if should_close:

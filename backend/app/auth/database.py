@@ -51,6 +51,7 @@ def connect(path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 10000")
+    connection.execute("PRAGMA synchronous = NORMAL")
     return connection
 
 
@@ -92,7 +93,6 @@ def migrate(path: str | os.PathLike[str] | None = None) -> Path:
     try:
         _chmod_database(db_path)
         connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = NORMAL")
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
