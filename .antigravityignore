@@ -1,0 +1,13 @@
+.env
+.env.*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.gguf
+*.onnx
+FaceData/
+FaceModels/
+FaceTest/
+.venv/
+node_modules/
+.next/
