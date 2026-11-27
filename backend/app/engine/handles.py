@@ -16,6 +16,7 @@ from typing import Any
 from app.auth.database import connect
 
 MAX_HANDLE_LIFETIME_SECONDS = 86400
+HANDLE_KEY_PURPOSE = "media-handle-v1"
 
 _IN_MEMORY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS media_handles (
@@ -45,6 +46,15 @@ def root_identifier(root: Path) -> str:
     return hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:32]
 
 
+def derive_handle_key(session_secret: str, *, purpose: str = HANDLE_KEY_PURPOSE) -> bytes:
+    """Derive a domain-separated HMAC key from the session secret."""
+    return hmac.new(
+        session_secret.encode("utf-8"),
+        purpose.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+
+
 def stable_handle_id(
     session_secret: str,
     *,
@@ -58,6 +68,7 @@ def stable_handle_id(
     loc_end: float | None,
     code: bool,
     archive: bool,
+    purpose: str = HANDLE_KEY_PURPOSE,
 ) -> str:
     """Deterministic, opaque, session-bound handle ID (32 base64url chars of HMAC-SHA256)."""
     payload = "|".join((
@@ -72,11 +83,8 @@ def stable_handle_id(
         "1" if code else "0",
         "1" if archive else "0",
     ))
-    digest = hmac.new(
-        session_secret.encode("utf-8"),
-        payload.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
+    key = derive_handle_key(session_secret, purpose=purpose)
+    digest = hmac.new(key, payload.encode("utf-8"), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode("ascii")[:32]
 
 

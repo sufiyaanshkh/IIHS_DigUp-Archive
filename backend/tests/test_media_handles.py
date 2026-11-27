@@ -18,6 +18,7 @@ from app.auth.database import connect, migrate
 from app.auth.sessions import SESSION_COOKIE, create_session, load_session, utc_iso
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
+from app.engine.handles import HANDLE_KEY_PURPOSE, stable_handle_id
 from app.engine.supervisor import DigUpAdapter, MediaNotFound
 from app.faces.adapter import FakeAdapter
 from app.faces.config import FacesConfig
@@ -470,6 +471,28 @@ class MediaHandlesPhase1Tests(unittest.TestCase):
                 )
                 self.assertEqual(reject_resp.status_code, 200)
                 self.assertTrue(reject_resp.json()["rejected"])
+
+    def test_handle_key_derivation_uses_purpose_label(self) -> None:
+        common = dict(
+            root_id="root-abc",
+            relative_path="folder/photo.jpg",
+            file_size=1234,
+            mtime_ns=987654321,
+            kind="image",
+            segment_id=5,
+            loc=0.0,
+            loc_end=None,
+            code=False,
+            archive=False,
+        )
+        default_id = stable_handle_id("session-secret-1", **common)
+        explicit_id = stable_handle_id("session-secret-1", purpose=HANDLE_KEY_PURPOSE, **common)
+        other_label_id = stable_handle_id("session-secret-1", purpose="other-purpose-v1", **common)
+        self.assertEqual(HANDLE_KEY_PURPOSE, "media-handle-v1")
+        self.assertEqual(default_id, explicit_id)
+        self.assertNotEqual(default_id, other_label_id)
+        self.assertEqual(len(default_id), 32)
+        self.assertEqual(len(other_label_id), 32)
 
     def test_routes_do_not_call_private_register_hit(self) -> None:
         backend_root = Path(__file__).resolve().parents[1] / "app"
