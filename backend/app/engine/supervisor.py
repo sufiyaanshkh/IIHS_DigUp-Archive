@@ -9,10 +9,11 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from app.core.engine_config import EngineSettings
+from app.engine.handles import MediaHandleStore, StoredHandle, root_identifier
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,10 @@ class MediaReference:
     expires_at: float
     code: bool = False
     archive: bool = False
+    segment_id: int | None = None
+    index_generation: int = 0
+    file_size: int | None = None
+    mtime_ns: int | None = None
 
 
 class SearchProcess:
@@ -384,11 +389,12 @@ class IndexJob:
 
 
 class DigUpAdapter:
-    def __init__(self, settings: EngineSettings):
+    def __init__(self, settings: EngineSettings, *, handle_db_path: Path | str | None = None):
         self.settings = settings
         self.search_process = SearchProcess(settings)
         self.index_job = IndexJob(settings, after_sync=self._reload_search)
-        self._media: dict[str, MediaReference] = {}
+        self._handles = MediaHandleStore(handle_db_path)
+        self.index_generation = 0
 
     async def configure(self, settings: EngineSettings) -> None:
         self.settings = settings
@@ -407,6 +413,7 @@ class DigUpAdapter:
     async def _reload_search(self) -> None:
         if self.search_process.running:
             await self.search_process.request("reload")
+            self.index_generation += 1
 
     async def prewarm(self) -> dict[str, Any]:
         response = await self.search_process.request("prewarm")
@@ -414,6 +421,7 @@ class DigUpAdapter:
 
     async def reload_search(self) -> dict[str, Any]:
         response = await self.index_job.reload_search(self.search_process)
+        self.index_generation += 1
         return {"vectors": response["vectors"], "code_vectors": response["code_vectors"]}
 
     def health(self) -> dict[str, Any]:
@@ -469,11 +477,11 @@ class DigUpAdapter:
             query, kinds, mode, limit, session_id=session_id,
             code=code, prefix_last=prefix_last,
         )
+        raw_hits = response.get("hits", [])
+        registered = self.register_hits(raw_hits, session_id, code=code)
         hits = []
         strong = 0
-        self._expire_handles()
-        for index, raw_hit in enumerate(response.get("hits", [])):
-            safe = self._register_hit(raw_hit, session_id, code=code)
+        for index, safe in enumerate(registered):
             if safe is not None:
                 hits.append(safe)
                 if index < response.get("strong", 0):
@@ -498,105 +506,193 @@ class DigUpAdapter:
             prefix_last=prefix_last, code=code
         )
 
+    def register_hits(
+        self,
+        hits: list[dict[str, Any]],
+        session_id: str,
+        *,
+        code: bool = False,
+        root_hint: Path | None = None,
+        archive: bool = False,
+    ) -> list[dict[str, Any] | None]:
+        """Validate hits and persist their handles in a single batch transaction."""
+        results: list[dict[str, Any] | None] = [None] * len(hits)
+        records: list[StoredHandle] = []
+        now = time.time()
+        expires_at = now + self.settings.handle_ttl_seconds
+        roots = self.settings.code_roots if code else self.settings.roots
+        exclusions = self.settings.code_excluded_folders if code else self.settings.excluded_folders
+        resolved_roots: tuple[Path, ...] | None = None
+        requested_root: Path | None = None
+        if root_hint is not None:
+            try:
+                requested_root = root_hint.resolve(strict=True)
+            except OSError:
+                return results
+            if not archive:
+                configured: list[Path] = []
+                for folder in roots:
+                    try:
+                        configured.append(folder.resolve(strict=True))
+                    except OSError:
+                        continue
+                if requested_root not in configured:
+                    return results
+                resolved_roots = (requested_root,)
+            else:
+                resolved_roots = (requested_root,)
+
+        for index, hit in enumerate(hits):
+            path_text = hit.get("path")
+            if not isinstance(path_text, str) or (hit.get("kind") == "code") != code:
+                continue
+            try:
+                actual = Path(path_text).resolve(strict=True)
+                target_roots = resolved_roots if resolved_roots is not None else roots
+                root = _permitted_root(actual, target_roots, exclusions)
+                if root is None or not actual.is_file():
+                    continue
+                if not code and not archive and actual.suffix.lower().lstrip(".") in self.settings.excluded_extensions:
+                    continue
+                relative = actual.relative_to(root)
+                file_stat = actual.stat()
+            except (OSError, ValueError):
+                continue
+
+            handle = secrets.token_urlsafe(24)
+            info = hit.get("info") if isinstance(hit.get("info"), dict) else {}
+            kind = str(hit.get("kind", "doc"))
+            segment = str(hit.get("segment", "name"))
+            raw_seg_id = hit.get("segment_id")
+            segment_id = int(raw_seg_id) if isinstance(raw_seg_id, int) and not isinstance(raw_seg_id, bool) else None
+            loc = hit.get("loc")
+            loc_end = hit.get("loc_end")
+            loc_val = float(loc) if isinstance(loc, (int, float)) and not isinstance(loc, bool) else None
+            loc_end_val = float(loc_end) if isinstance(loc_end, (int, float)) and not isinstance(loc_end, bool) else None
+            display_hit = {
+                "kind": kind,
+                "segment": segment,
+                "loc": loc,
+                "loc_end": loc_end,
+                "info": info,
+                "modified": hit.get("modified"),
+                "size": hit.get("size"),
+                "excerpt": hit.get("excerpt"),
+            }
+            records.append(
+                StoredHandle(
+                    id=handle,
+                    session_id=session_id,
+                    root_id=root_identifier(root),
+                    relative_path=relative.as_posix(),
+                    file_size=file_stat.st_size,
+                    mtime_ns=file_stat.st_mtime_ns,
+                    kind=kind,
+                    segment_id=segment_id,
+                    loc=loc_val,
+                    loc_end=loc_end_val,
+                    code=code,
+                    archive=archive,
+                    index_generation=self.index_generation,
+                    created_at=now,
+                    expires_at=expires_at,
+                    display_hit=display_hit,
+                )
+            )
+            display_kind = "document" if kind in ("doc", "pdf") else kind
+            if kind == "screenshot":
+                display_kind = "screenshot"
+            location = _location(kind, segment, loc, loc_end)
+            preview = f"/api/media/{handle}/preview"
+            if kind == "video":
+                preview = f"/api/media/{handle}/frame?at={loc if loc is not None else 0}"
+            results[index] = {
+                "id": handle,
+                "name": actual.name,
+                "folder": str(relative.parent) if str(relative.parent) != "." else root.name,
+                "kind": display_kind,
+                "engine_kind": kind,
+                "segment": segment,
+                "location": location,
+                "loc": loc,
+                "loc_end": loc_end,
+                "score": hit.get("score"),
+                "excerpt": hit.get("excerpt"),
+                "metadata": info,
+                "modified": hit.get("modified"),
+                "size": hit.get("size"),
+                "mime_type": mimetypes.guess_type(actual.name)[0] or "application/octet-stream",
+                "preview_url": preview if kind in ("image", "screenshot", "pdf", "video") else None,
+                "download_url": f"/api/media/{handle}/download",
+                "reason": _reason(kind, segment, loc, loc_end, hit.get("z"), hit.get("keyword_rank")),
+            }
+
+        if records:
+            self._handles.register_batch(records)
+        return results
+
     def _register_hit(self, hit: dict[str, Any], session_id: str, *, code: bool = False,
                       root_hint: Path | None = None, archive: bool = False) -> dict[str, Any] | None:
-        path_text = hit.get("path")
-        if not isinstance(path_text, str) or (hit.get("kind") == "code") != code:
-            return None
-        try:
-            actual = Path(path_text).resolve(strict=True)
-            roots = self.settings.code_roots if code else self.settings.roots
-            exclusions = self.settings.code_excluded_folders if code else self.settings.excluded_folders
-            if root_hint is None:
-                root = _permitted_root(actual, roots, exclusions)
-            else:
-                requested_root = root_hint.resolve(strict=True)
-                if archive:
-                    root = _permitted_root(actual, (requested_root,), exclusions)
-                else:
-                    configured_roots = tuple(folder.resolve(strict=True) for folder in roots)
-                    root = _permitted_root(actual, (requested_root,), exclusions) \
-                        if requested_root in configured_roots else None
-            if root is None or not actual.is_file():
-                return None
-            if not code and not archive and actual.suffix.lower().lstrip(".") in self.settings.excluded_extensions:
-                return None
-            relative = actual.relative_to(root)
-        except (OSError, ValueError):
-            return None
-        handle = secrets.token_urlsafe(24)
-        info = hit.get("info") if isinstance(hit.get("info"), dict) else {}
-        kind = str(hit.get("kind", "doc"))
-        segment = str(hit.get("segment", "name"))
-        loc = hit.get("loc")
-        loc_end = hit.get("loc_end")
-        reference = MediaReference(actual, root, hit, session_id,
-                                   time.monotonic() + self.settings.handle_ttl_seconds, code, archive)
-        self._media[handle] = reference
-        if len(self._media) > 1000:
-            self._expire_handles(force=True)
-        display_kind = "document" if kind in ("doc", "pdf") else kind
-        if kind == "screenshot":
-            display_kind = "screenshot"
-        location = _location(kind, segment, loc, loc_end)
-        preview = f"/api/media/{handle}/preview"
-        if kind == "video":
-            preview = f"/api/media/{handle}/frame?at={loc if loc is not None else 0}"
-        return {
-            "id": handle,
-            "name": actual.name,
-            "folder": str(relative.parent) if str(relative.parent) != "." else root.name,
-            "kind": display_kind,
-            "engine_kind": kind,
-            "segment": segment,
-            "location": location,
-            "loc": loc,
-            "loc_end": loc_end,
-            "score": hit.get("score"),
-            "excerpt": hit.get("excerpt"),
-            "metadata": info,
-            "modified": hit.get("modified"),
-            "size": hit.get("size"),
-            "mime_type": mimetypes.guess_type(actual.name)[0] or "application/octet-stream",
-            "preview_url": preview if kind in ("image", "screenshot", "pdf", "video") else None,
-            "download_url": f"/api/media/{handle}/download",
-            "reason": _reason(kind, segment, loc, loc_end, hit.get("z"), hit.get("keyword_rank")),
-        }
+        return self.register_hits([hit], session_id, code=code, root_hint=root_hint, archive=archive)[0]
 
     def _expire_handles(self, force: bool = False) -> None:
-        now = time.monotonic()
-        for handle, reference in list(self._media.items()):
-            if reference.expires_at <= now or (force and len(self._media) > 900):
-                self._media.pop(handle, None)
+        self._handles.purge_expired()
+
+    def delete_session_handles(self, session_id: str) -> int:
+        return self._handles.delete_session(session_id)
+
+    def purge_expired_handles(self) -> int:
+        return self._handles.purge_expired()
 
     def media(self, handle: str, *, session_id: str) -> MediaReference:
-        reference = self._media.get(handle)
-        if reference is None or reference.expires_at <= time.monotonic():
-            self._media.pop(handle, None)
+        record = self._handles.get(handle, session_id=session_id)
+        if record is None:
             raise MediaNotFound("Search result handle expired or was not found")
-        if not secrets.compare_digest(reference.session_id, session_id):
-            raise MediaNotFound("Search result handle expired or was not found")
+        roots = self.settings.code_roots if record.code else self.settings.roots
+        exclusions = self.settings.code_excluded_folders if record.code else self.settings.excluded_folders
+        matched_root: Path | None = None
+        for folder in roots:
+            try:
+                resolved = folder.resolve(strict=True)
+            except OSError:
+                continue
+            if root_identifier(resolved) == record.root_id:
+                matched_root = resolved
+                break
+        if matched_root is None:
+            raise MediaForbidden("Media is outside configured archive roots")
         try:
-            actual = reference.path.resolve(strict=True)
-            roots = self.settings.code_roots if reference.code else self.settings.roots
-            exclusions = self.settings.code_excluded_folders if reference.code else self.settings.excluded_folders
-            configured_roots = []
-            for folder in roots:
-                try:
-                    configured_roots.append(folder.resolve(strict=True))
-                except OSError:
-                    continue
-            root = (_permitted_root(actual, (reference.root,), exclusions)
-                    if reference.archive or reference.root in configured_roots else None)
+            actual = (matched_root / PurePosixPath(record.relative_path)).resolve(strict=True)
+            root = _permitted_root(actual, (matched_root,), exclusions)
         except OSError as exc:
             raise MediaNotFound("Media source is unavailable") from exc
         if (not actual.is_file() or root is None or
-                (not reference.code and not reference.archive
+                (not record.code and not record.archive
                  and actual.suffix.lower().lstrip(".") in self.settings.excluded_extensions)):
             raise MediaForbidden("Media is outside configured archive roots")
-        reference.path = actual
-        reference.root = root
-        return reference
+        hit = record.display_hit if record.display_hit is not None else {
+            "kind": record.kind,
+            "segment": "name",
+            "loc": record.loc,
+            "loc_end": record.loc_end,
+            "info": {},
+            "modified": record.mtime_ns / 1_000_000_000,
+            "size": record.file_size,
+            "excerpt": None,
+        }
+        return MediaReference(
+            path=actual,
+            root=root,
+            hit=hit,
+            session_id=record.session_id,
+            expires_at=record.expires_at,
+            code=record.code,
+            archive=record.archive,
+            segment_id=record.segment_id,
+            index_generation=record.index_generation,
+            file_size=record.file_size,
+            mtime_ns=record.mtime_ns,
+        )
 
     async def render(self, handle: str, *, at: float | None, pixels: int,
                      session_id: str, frame_only: bool = False) -> Path:
@@ -630,6 +726,7 @@ class DigUpAdapter:
 
     async def close(self) -> None:
         await asyncio.gather(self.search_process.close(), self.index_job.close(), return_exceptions=True)
+        self._handles.close()
 
 
 def _within(path: Path, root: Path) -> bool:

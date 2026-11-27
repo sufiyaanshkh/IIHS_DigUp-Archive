@@ -156,7 +156,8 @@ def create_router(service: FaceService) -> APIRouter:
                 status_code=503,
                 detail="Review media could not be verified against the current archive",
             ) from exc
-        detections = []
+        valid_entries = []
+        raw_hits = []
         for appearance in current:
             try:
                 bbox = json.loads(appearance["bbox"])
@@ -170,7 +171,8 @@ def create_router(service: FaceService) -> APIRouter:
             ):
                 continue
             frame_ms = appearance["frame_ms"]
-            hit = adapter._register_hit(
+            valid_entries.append((appearance, bbox, frame_ms))
+            raw_hits.append(
                 {
                     "path": str(appearance["path"]),
                     "kind": appearance["kind"],
@@ -180,9 +182,11 @@ def create_router(service: FaceService) -> APIRouter:
                     "info": {},
                     "modified": appearance["mtime_ns"] / 1_000_000_000,
                     "size": appearance["size"],
-                },
-                actor.session_id,
+                }
             )
+        registered = adapter.register_hits(raw_hits, actor.session_id)
+        detections = []
+        for (appearance, bbox, frame_ms), hit in zip(valid_entries, registered):
             if hit is None:
                 continue
             detections.append({

@@ -65,7 +65,8 @@ class AuthDatabaseTests(unittest.TestCase):
         with self.connect() as connection:
             rows = connection.execute("SELECT version FROM schema_migrations").fetchall()
         self.assertEqual([row[0] for row in rows], [
-            "001_initial_auth_schema.sql", "002_oidc_flow_sessions.sql", "003_local_auth.sql"
+            "001_initial_auth_schema.sql", "002_oidc_flow_sessions.sql", "003_local_auth.sql",
+            "004_media_handles.sql",
         ])
 
     def test_connect_does_not_chmod_database_per_connection(self) -> None:

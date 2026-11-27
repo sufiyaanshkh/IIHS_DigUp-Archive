@@ -260,16 +260,24 @@ async def _text_person_search(
                 (item["root_id"], item["relative_path"], item["size"], item["mtime_ns"]): item
                 for item in appearances
             }
-            hits = []
-            strong = 0
-            facets: Counter[tuple[str, str]] = Counter()
+            matched_entries: list[tuple[int, dict, dict]] = []
             for index, (raw_hit, key) in enumerate(zip(raw.get("hits", []), hit_keys)):
                 if key is None:
                     continue
                 appearance = by_key.get(key)
                 if appearance is None:
                     continue
-                safe = adapter._register_hit(raw_hit, session.session_id)
+                matched_entries.append((index, raw_hit, appearance))
+                if len(matched_entries) >= body.limit:
+                    break
+            registered = adapter.register_hits(
+                [entry[1] for entry in matched_entries],
+                session.session_id,
+            )
+            hits = []
+            strong = 0
+            facets: Counter[tuple[str, str]] = Counter()
+            for (index, _raw_hit, appearance), safe in zip(matched_entries, registered):
                 if safe is None:
                     continue
                 safe["people"] = appearance["people"]
@@ -334,27 +342,29 @@ def _person_gallery(
         modified_before_ns=modified_before_ns,
     )
     current = attach_current_index_paths(adapter.settings, appearances)
-    hits = []
-    facets: Counter[tuple[str, str]] = Counter()
-    for appearance in current:
-        frame_ms = appearance["frame_ms"]
-        raw_hit = {
+    raw_hits = [
+        {
             "path": str(appearance["path"]),
             "kind": appearance["kind"],
             "segment": "visual" if appearance["kind"] == "video" else "name",
-            "loc": frame_ms / 1000 if frame_ms is not None else 0,
+            "loc": appearance["frame_ms"] / 1000 if appearance["frame_ms"] is not None else 0,
             "score": 0.0,
             "excerpt": None,
             "info": {},
             "modified": appearance["mtime_ns"] / 1_000_000_000,
             "size": appearance["size"],
         }
-        safe = adapter._register_hit(raw_hit, session.session_id)
+        for appearance in current
+    ]
+    registered = adapter.register_hits(raw_hits, session.session_id)
+    hits = []
+    facets: Counter[tuple[str, str]] = Counter()
+    for appearance, safe in zip(current, registered):
         if safe is None:
             continue
         safe["people"] = appearance["people"]
         safe["match_band"] = appearance["match_band"]
-        safe["frame_ms"] = frame_ms
+        safe["frame_ms"] = appearance["frame_ms"]
         hits.append(safe)
         for person in appearance["people"]:
             facets[(person["id"], person["name"])] += 1
@@ -505,9 +515,9 @@ def browse_archive(
     selected_rows.sort(key=sort_key, reverse=direction == "desc")
     page_rows = selected_rows[offset:offset + limit]
     adapter = _adapter(request)
+    registered = adapter.register_hits(page_rows, session.session_id, root_hint=root, archive=True)
     items: list[ArchiveItem] = []
-    for row in page_rows:
-        safe = adapter._register_hit(row, session.session_id, root_hint=root, archive=True)
+    for row, safe in zip(page_rows, registered):
         if safe is None:
             continue
         items.append(ArchiveItem(**safe, relative_path=str(row["relative_path"]),

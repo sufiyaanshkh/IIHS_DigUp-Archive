@@ -118,9 +118,16 @@ def logout(request: Request, response: Response, connection: sqlite3.Connection 
                 "WHERE id=? AND revoked_at IS NULL",
                 (utc_iso(), user["id"], "logout", user["session_id"]),
             )
+            connection.execute(
+                "DELETE FROM media_handles WHERE session_id=?",
+                (user["session_id"],),
+            )
             audit(connection, "session.revoked", "SUCCESS", actor=user["id"],
                   target=user["id"], reason="logout", request_id=_request_id(request))
             connection.commit()
+            digup = getattr(request.app.state, "digup", None)
+            if digup is not None and hasattr(digup, "delete_session_handles"):
+                digup.delete_session_handles(user["session_id"])
         response.status_code = 204
         response.headers.append("set-cookie", clear_cookie_header(settings))
         return response

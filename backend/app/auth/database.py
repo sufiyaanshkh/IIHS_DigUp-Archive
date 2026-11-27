@@ -91,6 +91,8 @@ def migrate(path: str | os.PathLike[str] | None = None) -> Path:
     connection = connect(db_path)
     try:
         _chmod_database(db_path)
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA synchronous = NORMAL")
         connection.execute("BEGIN IMMEDIATE")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("

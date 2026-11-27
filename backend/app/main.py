@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 import logging
 import os
@@ -16,7 +17,7 @@ from app.api.routes.auth import register_oauth, router as auth_router
 from app.api.routes.local_auth import router as local_auth_router
 from app.api.routes.admin import router as admin_router
 from app.api.routes.archive import router as archive_router
-from app.auth.database import migrate
+from app.auth.database import database_path, migrate
 from app.auth.oidc import OIDCFlowSessionMiddleware
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
@@ -56,11 +57,18 @@ def create_app(
         base_engine,
         path=Path(configured_settings_path) if configured_settings_path else None,
     )
-    archive_engine = digup or DigUpAdapter(archive_settings.engine_settings())
+    archive_engine = digup or DigUpAdapter(
+        archive_settings.engine_settings(),
+        handle_db_path=database_path(db_path),
+    )
     if digup is not None:
         archive_engine.settings = archive_settings.engine_settings()
         archive_engine.search_process.settings = archive_engine.settings
         archive_engine.index_job.settings = archive_engine.settings
+        if getattr(archive_engine, "_handles", None) is not None and archive_engine._handles.db_path is None:
+            archive_engine._handles.close()
+            from app.engine.handles import MediaHandleStore
+            archive_engine._handles = MediaHandleStore(database_path(db_path))
     face_service = None
     if enabled_from_env():
         from app.faces.config import FacesConfig
@@ -76,14 +84,32 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        purge_task: asyncio.Task[None] | None = None
+
+        async def _purge_handles_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(300)
+                    await asyncio.to_thread(archive_engine.purge_expired_handles)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Periodic media handle purge failed")
+
         try:
             migrate(db_path)
+            if hasattr(archive_engine, "purge_expired_handles"):
+                await asyncio.to_thread(archive_engine.purge_expired_handles)
+                purge_task = asyncio.create_task(_purge_handles_loop())
             if face_service is not None:
                 face_service.initialize()
                 face_service.start_resume_in_background()
                 face_service.start_retention_purge_in_background()
             yield
         finally:
+            if purge_task is not None and not purge_task.done():
+                purge_task.cancel()
+                await asyncio.gather(purge_task, return_exceptions=True)
             if face_service is not None:
                 await face_service.close()
             await archive_engine.close()

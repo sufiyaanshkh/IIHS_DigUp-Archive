@@ -56,7 +56,13 @@ def load_session(connection: sqlite3.Connection, cookie: str | None) -> tuple[sq
         "JOIN users u ON u.id=s.user_id LEFT JOIN local_credentials c ON c.user_id=u.id "
         "WHERE s.id=?", (sid,),
     ).fetchone()
-    if row is None or row["revoked_at"] or row["expires_at"] <= utc_iso():
+    if row is None:
+        return None
+    if row["revoked_at"] or row["expires_at"] <= utc_iso():
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_handles'"
+        ).fetchone() is not None:
+            connection.execute("DELETE FROM media_handles WHERE session_id=?", (sid,))
         return None
     if not hmac.compare_digest(row["session_secret_hash"], hashlib.sha256(secret.encode()).hexdigest()):
         return None
