@@ -127,21 +127,35 @@ def _read_only_index(index_path: Path) -> sqlite3.Connection:
         raise ScanSafetyError("The DigUp index is unreadable; scanning is paused") from exc
 
 
+def _canonical_root_pairs(
+    configured_roots: tuple[Path, ...],
+) -> tuple[tuple[Path, Path], ...]:
+    """Verify roots, deduplicate identical resolved paths, and keep outermost roots."""
+    verified: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
+    for configured in configured_roots:
+        resolved = _verified_directory(configured)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        verified.append((Path(os.path.abspath(configured)), resolved))
+    outermost: list[tuple[Path, Path]] = []
+    for configured, resolved in verified:
+        if any(
+            other_resolved != resolved and _is_inside(resolved, other_resolved)
+            for _, other_resolved in verified
+        ):
+            continue
+        outermost.append((configured, resolved))
+    return tuple(outermost)
+
+
 def enumerate_indexed_media(
     settings: EngineSettings,
     *,
     include_videos: bool = True,
 ) -> list[IndexedMedia]:
-    root_pairs = tuple(
-        (Path(os.path.abspath(root)), _verified_directory(root))
-        for root in settings.roots
-    )
-    roots = tuple(resolved for _, resolved in root_pairs)
-    if len(set(roots)) != len(roots):
-        raise ScanSafetyError("Configured source roots overlap or have an uncertain identity")
-    for index, root in enumerate(roots):
-        if any(_is_inside(root, other) or _is_inside(other, root) for other in roots[index + 1:]):
-            raise ScanSafetyError("Configured source roots overlap or have an uncertain identity")
+    root_pairs = _canonical_root_pairs(settings.roots)
     exclusions = tuple(_verified_directory(path) for path in settings.excluded_folders)
     if settings.index_dir.is_symlink() or not settings.index_dir.is_dir():
         raise ScanSafetyError("The DigUp index location is unavailable or has an uncertain identity")

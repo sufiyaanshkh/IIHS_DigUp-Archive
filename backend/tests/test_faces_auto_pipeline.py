@@ -6,12 +6,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+from app.core.engine_config import EngineSettings
 from app.faces.adapter import DetectedFace
 from app.faces.config import FacesConfig
 from app.faces.db import initialize as init_db
 from app.faces.enrollment import _filter_enrollment_detections
 from app.faces.enrollment_watcher import EnrollmentWatcher
-from app.faces.scanner import _write_scan_state
+from app.faces.scanner import _canonical_root_pairs, _write_scan_state
+from app.faces.search import verified_search_roots
 from app.faces.service import FaceService
 
 
@@ -131,6 +133,26 @@ class FacesAutoPipelineTests(unittest.TestCase):
             state["message"],
             "No consented, active enrollment references match this model",
         )
+
+    def test_overlapping_and_duplicate_roots_canonicalize_to_outermost(self) -> None:
+        parent = self.tmp / "archive_root"
+        nested = parent / "nested_events"
+        disjoint = self.tmp / "other_root"
+        nested.mkdir(parents=True)
+        disjoint.mkdir()
+
+        pairs = _canonical_root_pairs((parent, nested, parent, disjoint))
+        resolved = tuple(r for _, r in pairs)
+        self.assertEqual(resolved, (parent.resolve(), disjoint.resolve()))
+
+        settings = EngineSettings(
+            executable=self.tmp / "digup",
+            index_dir=self.tmp / "index",
+            model_dir=self.tmp / "models",
+            roots=(parent, nested, parent, disjoint),
+        )
+        search_roots = tuple(r for r, _ in verified_search_roots(settings))
+        self.assertEqual(search_roots, (parent.resolve(), disjoint.resolve()))
 
 
 if __name__ == "__main__":

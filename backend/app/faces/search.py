@@ -10,6 +10,7 @@ from app.faces.config import FacesConfig
 from app.faces.db import connect
 from app.faces.scanner import (
     ScanSafetyError,
+    _canonical_root_pairs,
     _is_inside,
     _read_only_index,
     _verified_directory,
@@ -300,13 +301,8 @@ def _add_people_labels(connection, rows, selected_ids, excluded_ids) -> list[dic
 
 
 def verified_search_roots(settings: EngineSettings) -> tuple[tuple[Path, str], ...]:
-    roots = []
-    for configured_root in settings.roots:
-        root = _verified_directory(configured_root)
-        roots.append((root, source_root_id(root)))
-    if len({root for root, _ in roots}) != len(roots):
-        raise ScanSafetyError("Configured source roots overlap or have an uncertain identity")
-    return tuple(roots)
+    pairs = _canonical_root_pairs(settings.roots)
+    return tuple((resolved, source_root_id(resolved)) for _, resolved in pairs)
 
 
 def candidate_key_from_hit(
