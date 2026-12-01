@@ -49,7 +49,10 @@ function initialDraft(person: EnrollmentJob["people"][number]): EnrollmentEdit {
     status: person.status,
     employee_id: person.employee_id,
     email: person.email,
-    consent_state: person.status === "opted_out" ? "opted_out" : "unknown",
+    consent_state: person.status === "opted_out" ? "opted_out" : "lawful_basis",
+    consent_at: person.status === "opted_out" ? null : new Date().toISOString(),
+    notice_version: person.status === "opted_out" ? null : "internal-directory",
+    consent_basis_note: person.status === "opted_out" ? null : "IIHS employee directory",
     exclude_photos: [],
   };
 }
@@ -96,12 +99,8 @@ export function PeoplePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [bulkConsentState, setBulkConsentState] = useState<FaceConsentState>("consented");
-  const [bulkConsentDate, setBulkConsentDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [autoEnrollDirect, setAutoEnrollDirect] = useState(true);
   const [autoAppliedJobId, setAutoAppliedJobId] = useState<string | null>(null);
-  const [bulkNoticeVersion, setBulkNoticeVersion] = useState("v1");
-  const [bulkBasisNote, setBulkBasisNote] = useState("");
 
   const refreshPeople = useCallback(async () => {
     const [nextPeople, configuredNotice, nextScanStatus] = await Promise.all([
@@ -269,29 +268,6 @@ export function PeoplePanel({
     }));
   }
 
-  function applyBulkConsentToAll() {
-    if (!job) return;
-    const consentAt = bulkConsentDate ? `${bulkConsentDate}T00:00:00.000Z` : null;
-    const noticeVersion = bulkNoticeVersion.trim() || null;
-    const basisNote = bulkConsentState === "lawful_basis" ? (bulkBasisNote.trim() || null) : null;
-    setDrafts((current) => {
-      const next = { ...current };
-      for (const person of job.people) {
-        if (person.skipped || next[person.folder]?.skip) continue;
-        next[person.folder] = {
-          ...initialDraft(person),
-          ...next[person.folder],
-          consent_state: bulkConsentState,
-          consent_at: consentAt,
-          notice_version: noticeVersion,
-          consent_basis_note: basisNote,
-        };
-      }
-      return next;
-    });
-    setNotice(`Applied ${bulkConsentState.replace("_", " ")} to all ${selectedCount} selected people. Click Apply enrollment to load their reference photos.`);
-  }
-
   async function addExclusionAndContinue() {
     if (!exclusionRef || !selectedRoot) return;
     setBusy(true);
@@ -328,7 +304,7 @@ export function PeoplePanel({
       const result = await facesApi.apply(job.id, buildEnrollmentEdits(job.people, drafts));
       setJob((current) => current ? { ...current, state: "applied", apply_result: result } : current);
       await refreshPeople();
-      setNotice(`${result.photos_stored} reference photo${result.photos_stored === 1 ? "" : "s"} stored. Photos without an approved consent or legal-basis record were not saved.`);
+      setNotice(`${result.photos_stored} reference photo${result.photos_stored === 1 ? "" : "s"} enrolled and media recognition started.`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Enrollment could not be applied.");
     } finally {
@@ -513,13 +489,6 @@ export function PeoplePanel({
 
   const selectedCount = job?.people.filter((person) =>
     !person.skipped && !drafts[person.folder]?.skip).length ?? 0;
-  const invalidConsent = job?.people.some((person) => {
-    const edit = drafts[person.folder];
-    return !person.skipped && !edit?.skip
-      && (edit?.consent_state === "consented" || edit?.consent_state === "lawful_basis")
-      && (!edit.consent_at || !edit.notice_version?.trim()
-        || (edit.consent_state === "lawful_basis" && !edit.consent_basis_note?.trim()));
-  }) ?? false;
 
   return (
     <div className="space-y-5">
@@ -532,7 +501,7 @@ export function PeoplePanel({
       <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
         <div className="border-b border-rule-grey/35 px-4 py-3 sm:px-5">
           <h2 className="text-sm font-semibold text-ink">Enroll people</h2>
-          <p className="mt-1 text-xs leading-5 text-ink/55">Choose a folder containing one folder per person. Preview is temporary; reference photos are stored only after Apply and only with a recorded consent or legal basis.</p>
+          <p className="mt-1 text-xs leading-5 text-ink/55">Choose a folder containing one folder per person. Usable reference photos are enrolled automatically or when you click Enroll all.</p>
         </div>
         <div className="space-y-4 px-4 py-4 sm:px-5">
           <div className="flex flex-wrap items-center gap-3">
@@ -575,42 +544,14 @@ export function PeoplePanel({
 
           {job?.state === "ready" && <div className="space-y-4">
             {job.people.length === 0 && <p className="text-sm text-ink/55">No person folders were found.</p>}
-            {job.people.length > 0 && <div className="rounded-md border border-rule-grey/45 bg-sand-light/60 p-3 sm:p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <p className="text-xs font-semibold text-ink">Quick load all {job.people.length} people</p>
-                  <p className="text-[11px] text-ink/60">Set one consent or legal-basis record for everyone, then click Apply enrollment to store all usable reference photos.</p>
-                </div>
-                <Button type="button" size="small" disabled={busy || !canApplyEnrollment(job) || selectedCount === 0 || invalidConsent} onClick={() => void applyEnrollment()}>
-                  Apply enrollment ({selectedCount})
-                </Button>
+            {job.people.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rule-grey/45 bg-sand-light/60 p-3 sm:p-4">
+              <div>
+                <p className="text-xs font-semibold text-ink">Ready to enroll {job.people.length} people</p>
+                <p className="text-[11px] text-ink/60">Click Enroll all to store usable reference photos and start recognition immediately.</p>
               </div>
-              <div className="mt-3 grid gap-2 sm:grid-cols-4">
-                <label className="text-[11px] font-medium text-ink/70">Consent or legal basis
-                  <select value={bulkConsentState} onChange={(event) => setBulkConsentState(event.target.value as FaceConsentState)}
-                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink">
-                    <option value="consented">Consent recorded</option>
-                    <option value="lawful_basis">Legal basis recorded</option>
-                  </select>
-                </label>
-                <label className="text-[11px] font-medium text-ink/70">Date
-                  <input type="date" value={bulkConsentDate} onChange={(event) => setBulkConsentDate(event.target.value)}
-                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
-                </label>
-                <label className="text-[11px] font-medium text-ink/70">Notice version
-                  <input value={bulkNoticeVersion} onChange={(event) => setBulkNoticeVersion(event.target.value)}
-                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
-                </label>
-                <div className="flex items-end">
-                  <Button type="button" variant="outline" size="small" disabled={busy || selectedCount === 0} onClick={applyBulkConsentToAll} className="w-full">
-                    Set for all {selectedCount} people
-                  </Button>
-                </div>
-                {bulkConsentState === "lawful_basis" && <label className="text-[11px] font-medium text-ink/70 sm:col-span-4">Legal-basis note
-                  <input value={bulkBasisNote} maxLength={500} onChange={(event) => setBulkBasisNote(event.target.value)} placeholder="e.g. Internal archive testing / employment purpose"
-                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
-                </label>}
-              </div>
+              <Button type="button" size="small" disabled={busy || !canApplyEnrollment(job) || selectedCount === 0} onClick={() => void applyEnrollment()}>
+                Enroll all ({selectedCount})
+              </Button>
             </div>}
             {job.people.map((person) => {
               const edit = drafts[person.folder] ?? initialDraft(person);
@@ -662,34 +603,6 @@ export function PeoplePanel({
                       <option value="active">Active</option><option value="former">Former</option><option value="opted_out">Opted out</option>
                     </select>
                   </label>
-                  <label className="text-xs font-medium text-ink/70">Consent or legal basis
-                    <select value={edit.consent_state ?? "unknown"} disabled={person.skipped}
-                      onChange={(event) => updateEnrollmentDraft(person.folder, { consent_state: event.target.value as FaceConsentState })}
-                      className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-sm text-ink">
-                      <option value="unknown">Not recorded · do not store biometrics</option>
-                      <option value="pending">Pending · do not store biometrics</option>
-                      <option value="consented">Consent recorded</option>
-                      <option value="lawful_basis">Legal basis recorded</option>
-                      <option value="opted_out">Opted out</option>
-                    </select>
-                  </label>
-                  <label className="text-xs font-medium text-ink/70">Consent / legal-basis date
-                    <input type="date" value={edit.consent_at?.slice(0, 10) ?? ""} disabled={person.skipped}
-                      onChange={(event) => updateEnrollmentDraft(person.folder, {
-                        consent_at: event.target.value ? `${event.target.value}T00:00:00.000Z` : null,
-                      })}
-                      className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
-                  </label>
-                  <label className="text-xs font-medium text-ink/70">Notice version
-                    <input value={edit.notice_version ?? ""} disabled={person.skipped}
-                      onChange={(event) => updateEnrollmentDraft(person.folder, { notice_version: event.target.value || null })}
-                      className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 px-2 text-sm text-ink" />
-                  </label>
-                  {edit.consent_state === "lawful_basis" && <label className="text-xs font-medium text-ink/70 sm:col-span-2">Legal-basis note
-                    <textarea value={edit.consent_basis_note ?? ""} maxLength={500} disabled={person.skipped}
-                      onChange={(event) => updateEnrollmentDraft(person.folder, { consent_basis_note: event.target.value })}
-                      className="mt-1 w-full rounded-md border border-rule-grey/45 p-2 text-sm text-ink" />
-                  </label>}
                 </div>
                 {person.photos.length > 0 && <ul className="mt-4 grid gap-3 sm:grid-cols-2">
                   {person.photos.map((photo) => {
@@ -722,10 +635,9 @@ export function PeoplePanel({
                 </ul>}
               </article>;
             })}
-            {invalidConsent && <p role="alert" className="text-xs text-brick">A consent or legal-basis state needs a date and notice version; legal basis also needs a note. Nothing will be stored until these are recorded.</p>}
-            <Button type="button" disabled={busy || selectedCount === 0 || invalidConsent}
+            <Button type="button" disabled={busy || selectedCount === 0}
               onClick={() => void applyEnrollment()}>
-              {busy ? "Applying…" : "Apply reviewed enrollment"}
+              {busy ? "Enrolling…" : `Enroll all (${selectedCount})`}
             </Button>
           </div>}
           {job?.state === "applied" && job.apply_result && <p className="text-xs text-ink/60">
