@@ -97,6 +97,16 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
         : error instanceof Error ? error.message : "Could not retrieve this file.");
     }
   }
+  async function openLocally() {
+    setDownloadError(null);
+    try {
+      await archiveApi.openLocal(result.id);
+    } catch (error) {
+      setDownloadError(error instanceof ArchiveApiError && error.status === 404
+        ? "This result link has expired. Search again to refresh it."
+        : error instanceof Error ? error.message : "Could not open this file locally.");
+    }
+  }
   return (
     <aside aria-label="Selected result preview" className="flex flex-1 flex-col border-rule-grey/45 bg-sand-light xl:border-l">
       <div className="relative mx-5 mt-5 aspect-[4/3] overflow-hidden rounded-lg border border-rule-grey/35 bg-white">
@@ -205,8 +215,9 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
             </> : null}
           </div>
         </div>
-        <div className="mt-4 flex gap-2">
+        <div className="mt-4 flex flex-wrap gap-2">
           <Button type="button" onClick={downloadOriginal}>Download original</Button>
+          <Button type="button" variant="outline" onClick={openLocally}>Open in Preview</Button>
         </div>
         {downloadError || metadataError ? <p role="alert" className="mt-2 text-sm text-brick">{downloadError ?? metadataError}</p> : previewError ? <p role="alert" className="mt-2 text-sm text-brick">Preview unavailable for this page or media.</p> : !photography ? <p className="mt-2 text-xs text-ink/70">{result.location ? `Source location: ${result.location}` : "Preview and metadata from DigUp."}</p> : null}
       </div>

@@ -80,6 +80,7 @@ class ArchiveContractTests(unittest.TestCase):
             "/api/media/{handle}/frame": {"get"},
             "/api/media/{handle}/download": {"get"},
             "/api/media/{handle}/stream": {"get"},
+            "/api/media/{handle}/open-local": {"post"},
             "/api/settings": {"get"},
             "/api/settings/general": {"get"},
             "/api/settings/folders": {"get"},

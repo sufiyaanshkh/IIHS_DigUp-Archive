@@ -16,5 +16,29 @@
     "size": 38696353,
     "license": "Apache-2.0",
     "license_url": "https://github.com/opencv/opencv_zoo/blob/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface/LICENSE"
+  },
+  "profiles": {
+    "arcface_l": {
+      "model_id": "insightface-buffalo-l-scrfd10g-w600k-r50",
+      "archive": {
+        "url": "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+        "sha256": "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f",
+        "size": 288621354
+      },
+      "detector": {
+        "filename": "det_10g.onnx",
+        "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+        "size": 16923827,
+        "license": "Non-commercial research only",
+        "license_url": "https://github.com/deepinsight/insightface/blob/master/LICENSE"
+      },
+      "recognizer": {
+        "filename": "w600k_r50.onnx",
+        "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+        "size": 174383860,
+        "license": "Non-commercial research only",
+        "license_url": "https://github.com/deepinsight/insightface/blob/master/LICENSE"
+      }
+    }
   }
 }

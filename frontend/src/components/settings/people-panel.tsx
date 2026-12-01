@@ -96,6 +96,10 @@ export function PeoplePanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [bulkConsentState, setBulkConsentState] = useState<FaceConsentState>("consented");
+  const [bulkConsentDate, setBulkConsentDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [bulkNoticeVersion, setBulkNoticeVersion] = useState("v1");
+  const [bulkBasisNote, setBulkBasisNote] = useState("");
 
   const refreshPeople = useCallback(async () => {
     const [nextPeople, configuredNotice, nextScanStatus] = await Promise.all([
@@ -220,6 +224,29 @@ export function PeoplePanel({
         photos_found: 0, usable_photos: 0, issues: [], photos: [], skipped: false,
       }), ...current[folder], ...change },
     }));
+  }
+
+  function applyBulkConsentToAll() {
+    if (!job) return;
+    const consentAt = bulkConsentDate ? `${bulkConsentDate}T00:00:00.000Z` : null;
+    const noticeVersion = bulkNoticeVersion.trim() || null;
+    const basisNote = bulkConsentState === "lawful_basis" ? (bulkBasisNote.trim() || null) : null;
+    setDrafts((current) => {
+      const next = { ...current };
+      for (const person of job.people) {
+        if (person.skipped || next[person.folder]?.skip) continue;
+        next[person.folder] = {
+          ...initialDraft(person),
+          ...next[person.folder],
+          consent_state: bulkConsentState,
+          consent_at: consentAt,
+          notice_version: noticeVersion,
+          consent_basis_note: basisNote,
+        };
+      }
+      return next;
+    });
+    setNotice(`Applied ${bulkConsentState.replace("_", " ")} to all ${selectedCount} selected people. Click Apply enrollment to load their reference photos.`);
   }
 
   async function addExclusionAndContinue() {
@@ -497,6 +524,43 @@ export function PeoplePanel({
 
           {job?.state === "ready" && <div className="space-y-4">
             {job.people.length === 0 && <p className="text-sm text-ink/55">No person folders were found.</p>}
+            {job.people.length > 0 && <div className="rounded-md border border-rule-grey/45 bg-sand-light/60 p-3 sm:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-ink">Quick load all {job.people.length} people</p>
+                  <p className="text-[11px] text-ink/60">Set one consent or legal-basis record for everyone, then click Apply enrollment to store all usable reference photos.</p>
+                </div>
+                <Button type="button" size="small" disabled={busy || !canApplyEnrollment(job) || selectedCount === 0 || invalidConsent} onClick={() => void applyEnrollment()}>
+                  Apply enrollment ({selectedCount})
+                </Button>
+              </div>
+              <div className="mt-3 grid gap-2 sm:grid-cols-4">
+                <label className="text-[11px] font-medium text-ink/70">Consent or legal basis
+                  <select value={bulkConsentState} onChange={(event) => setBulkConsentState(event.target.value as FaceConsentState)}
+                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink">
+                    <option value="consented">Consent recorded</option>
+                    <option value="lawful_basis">Legal basis recorded</option>
+                  </select>
+                </label>
+                <label className="text-[11px] font-medium text-ink/70">Date
+                  <input type="date" value={bulkConsentDate} onChange={(event) => setBulkConsentDate(event.target.value)}
+                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
+                </label>
+                <label className="text-[11px] font-medium text-ink/70">Notice version
+                  <input value={bulkNoticeVersion} onChange={(event) => setBulkNoticeVersion(event.target.value)}
+                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
+                </label>
+                <div className="flex items-end">
+                  <Button type="button" variant="outline" size="small" disabled={busy || selectedCount === 0} onClick={applyBulkConsentToAll} className="w-full">
+                    Set for all {selectedCount} people
+                  </Button>
+                </div>
+                {bulkConsentState === "lawful_basis" && <label className="text-[11px] font-medium text-ink/70 sm:col-span-4">Legal-basis note
+                  <input value={bulkBasisNote} maxLength={500} onChange={(event) => setBulkBasisNote(event.target.value)} placeholder="e.g. Internal archive testing / employment purpose"
+                    className="mt-1 h-8 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-xs text-ink" />
+                </label>}
+              </div>
+            </div>}
             {job.people.map((person) => {
               const edit = drafts[person.folder] ?? initialDraft(person);
               return <article key={person.id} className="rounded-md border border-rule-grey/35 p-3 sm:p-4">

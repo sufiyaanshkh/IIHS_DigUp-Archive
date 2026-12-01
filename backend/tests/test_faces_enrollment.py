@@ -19,7 +19,7 @@ from app.faces.adapter import DetectedFace, FakeAdapter
 from app.faces.config import FacesConfig
 from app.faces.crypto import FaceCrypto
 from app.faces.db import connect
-from app.faces.enrollment import EnrollmentError, normalize_name, parse_folder_name
+from app.faces.enrollment import EnrollmentError, normalize_name, parse_folder_name, prepare_enrollment
 from app.faces.service import EnrollmentConflict, EnrollmentUnavailable, FaceService
 from app.main import create_app
 from app.settings.browser import DirectoryBrowser
@@ -355,3 +355,32 @@ class FaceEnrollmentTests(unittest.TestCase):
         self.assertEqual(invalid.status_code, 422)
         self.assertEqual(status.status_code, 200)
         service.start_scan.assert_awaited_once_with(person_id=None, rescan_all=True)
+
+    def test_preview_handles_no_face_and_multiple_faces_without_crashing(self) -> None:
+        enrollment = self.root / "enrollment-edge"
+        self._write_synthetic_image(enrollment / "Asha Rao" / "none.png")
+        self._write_synthetic_image(enrollment / "Bala Nair" / "multi.png")
+        for label, detections, expected_status in (
+            ("no_face", (), "no_face"),
+            ("multiple", (_FACE, _FACE), "multiple_faces"),
+        ):
+            with self.subTest(label=label):
+                prepared = prepare_enrollment(
+                    enrollment,
+                    root_identity="root-edge",
+                    config=FacesConfig(
+                        data_dir=self.root / "faces-edge",
+                        model_dir=self.root / "faces-edge" / "models",
+                        encryption_key=b"k" * 32,
+                    ),
+                    adapter=FakeAdapter(detections, (1.0, 0.0, 0.0)),
+                )
+                statuses = [
+                    photo["status"]
+                    for person in prepared.people
+                    for photo in person["photos"]
+                ]
+                self.assertEqual(statuses, [expected_status, expected_status])
+                for prepared_photo in prepared.photos.values():
+                    self.assertIsNone(prepared_photo.quality["lighting_mean"])
+                    self.assertIsNone(prepared_photo.quality["lighting_std"])

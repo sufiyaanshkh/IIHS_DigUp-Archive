@@ -74,7 +74,11 @@ class SearchProcess:
 
     @property
     def running(self) -> bool:
-        return self.process is not None and self.process.returncode is None
+        return (
+            self.process is not None
+            and self.process.returncode is None
+            and (self._reader is None or not self._reader.done())
+        )
 
     async def _start(self) -> None:
         async with self._start_lock:
@@ -103,6 +107,7 @@ class SearchProcess:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    limit=32 * 1024 * 1024,
                     env=self.settings.process_environment(),
                 )
             except OSError as exc:
@@ -207,6 +212,16 @@ class SearchProcess:
         await self._discard()
 
     async def _discard(self) -> None:
+        process = self.process
+        if process is not None and process.returncode is None:
+            try:
+                process.terminate()
+                await asyncio.wait_for(process.wait(), timeout=2)
+            except Exception:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
         tasks = [task for task in (self._reader, self._stderr) if task and task is not asyncio.current_task()]
         for task in tasks:
             if not task.done():

@@ -60,7 +60,14 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
     enabled: facesEnabled,
     retry: false,
   });
+  const identifiedPeopleQuery = useQuery({
+    queryKey: ["face-identified-people"],
+    queryFn: facesApi.identifiedPeople,
+    enabled: facesEnabled,
+    retry: false,
+  });
   const facePeople = facePeopleQuery.data ?? [];
+  const identifiedPeople = identifiedPeopleQuery.data ?? [];
   const faceControlsEnabled = facesEnabled && effectiveScope === "archive";
   const canReviewFaces = faceControlsEnabled
     && ["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role);
@@ -286,8 +293,8 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
         />
         <ArchiveSectionNav active="search" canReview={canReviewFaces} />
         {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 px-4 py-3 text-sm text-ink/70">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
-        {faceControlsEnabled && personFilters ? <PeopleFilters
-          facets={search.data?.people_facets ?? []}
+        {faceControlsEnabled && (personFilters || identifiedPeople.length > 0) ? <PeopleFilters
+          facets={personFilters && search.data?.people_facets?.length ? search.data.people_facets : identifiedPeople}
           included={activePeople}
           excluded={activeExcludedPeople}
           mode={peopleMode}
@@ -309,7 +316,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
         /> : null}
         {faceControlsEnabled && personSearchNotice ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-ink/70">{personSearchNotice}</p> : null}
         {rejectPersonMatch.error instanceof Error ? <p role="alert" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{rejectPersonMatch.error.message}</p> : null}
-        {search.data?.warning || (finalShown && mode === "hybrid" && search.data && !search.data.meaning) ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{search.data?.warning ?? "Meaning search was not used; showing keyword results."}</p> : null}
+        {search.data?.warning || (finalShown && searchQuery.length > 0 && mode === "hybrid" && search.data && !search.data.meaning) ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{search.data?.warning ?? "Meaning search was not used; showing keyword results."}</p> : null}
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <section ref={resultsRef} aria-label="Search results" className={`${compactDetails && previewOpen && selectedResult ? "hidden xl:block" : ""} min-h-0 min-w-0 flex-1 overflow-auto`}>
             {results.length || !weakerCount ? <ResultsGrid results={results} selectedId={selectedResult?.id ?? ""} canRejectPersonMatch={canSearchPeople && facesEnabled} onRejectPersonMatch={(result, personId) => rejectPersonMatch.mutate({ handle: result.id, personId })} onSelect={(result) => {

@@ -136,7 +136,7 @@ class FaceService:
         self._scan_stop_requested = False
         self._scan_control_path = config.data_dir / "scan-control.json"
         self.worker_state = "idle"
-        self.model_id = load_manifest()["model_id"]
+        self.model_id = load_manifest(profile=config.model_profile)["model_id"]
         self.database_path = None
 
     def initialize(self) -> None:
@@ -619,7 +619,9 @@ class FaceService:
         parent_pid = state.get("parent_pid")
         if self._pid_is_alive(worker_pid) or self._pid_is_alive(parent_pid):
             return None
-        if not all(path.is_file() for path in model_paths(self.config.model_dir)):
+        if not all(
+            path.is_file() for path in model_paths(self.config.model_dir, profile=self.config.model_profile)
+        ):
             state.update({
                 "state": "paused",
                 "message": "Pinned face models are not installed; the interrupted scan was not resumed",
@@ -752,7 +754,7 @@ class FaceService:
             environment.update({
                 "PYTHONPATH": str(backend_root),
                 "IIHS_FACES_DIR": str(self.config.data_dir),
-                "IIHS_FACES_KEY": base64.b64encode(self.config.encryption_key).decode("ascii"),
+                "IIHS_FACES_KEY": base64.urlsafe_b64encode(self.config.encryption_key).decode("ascii"),
                 "IIHS_FACES_MAX_THREADS": str(self.config.max_threads),
                 "IIHS_FACES_NICE": str(self.config.worker_nice),
                 "IIHS_FACES_MIN_FACE_SIZE": str(self.config.min_face_size),
@@ -766,7 +768,16 @@ class FaceService:
                 "IIHS_FACES_DUPLICATE_WARNING_SIMILARITY": str(
                     self.config.duplicate_warning_similarity
                 ),
+                "IIHS_FACES_MODEL": self.config.model_profile,
+                "IIHS_FACES_AUTO_ACCEPT_MARGIN": str(self.config.auto_accept_margin),
+                "IIHS_FACES_SCAN_VIDEOS": "true" if self.config.scan_videos else "false",
             })
+            if self.config.auto_accept_threshold is not None:
+                environment["IIHS_FACES_AUTO_ACCEPT_THRESHOLD"] = str(self.config.auto_accept_threshold)
+            if "IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS" in os.environ:
+                environment["IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS"] = os.environ[
+                    "IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS"
+                ]
             try:
                 self._scan_process = subprocess.Popen(
                     args,
@@ -1085,6 +1096,10 @@ class FaceService:
                 "Enrollment preview failed because a configured resource was unavailable"
             )
             job.state = "failed"
+        except Exception:
+            logging.getLogger(__name__).exception("Unexpected error during enrollment preview")
+            job.error = "Enrollment preview failed unexpectedly"
+            job.state = "failed"
         finally:
             self.worker_state = "idle"
 
@@ -1099,12 +1114,9 @@ class FaceService:
             return self._adapter
         async with self._adapter_lock:
             if self._adapter is None:
-                from app.faces.adapter import YuNetSFaceAdapter
+                from app.faces.adapter import create_adapter
 
-                self._adapter = YuNetSFaceAdapter(
-                    self.config.model_dir,
-                    confidence_threshold=self.config.detector_floor_score,
-                )
+                self._adapter = create_adapter(self.config)
         return self._adapter
 
     def _existing_embeddings(self, model_id: str) -> list[tuple[str, tuple[float, ...]]]:
@@ -1529,6 +1541,20 @@ class FaceService:
                 "SELECT id,display_name FROM people "
                 "WHERE status='active' AND consent_state IN ('consented','lawful_basis') "
                 "ORDER BY display_name COLLATE NOCASE,id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_identified_people(self) -> list[dict]:
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT p.id, p.display_name AS name, COUNT(DISTINCT d.media_id) AS count "
+                "FROM people p "
+                "JOIN detections d ON d.person_id = p.id "
+                "JOIN media_files m ON m.id = d.media_id "
+                "WHERE p.status='active' AND p.consent_state IN ('consented','lawful_basis') "
+                "AND d.status IN ('auto','confirmed') AND m.status='done' "
+                "GROUP BY p.id, p.display_name "
+                "ORDER BY count DESC, p.display_name COLLATE NOCASE, p.id"
             ).fetchall()
         return [dict(row) for row in rows]
 

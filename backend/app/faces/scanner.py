@@ -127,7 +127,11 @@ def _read_only_index(index_path: Path) -> sqlite3.Connection:
         raise ScanSafetyError("The DigUp index is unreadable; scanning is paused") from exc
 
 
-def enumerate_indexed_media(settings: EngineSettings) -> list[IndexedMedia]:
+def enumerate_indexed_media(
+    settings: EngineSettings,
+    *,
+    include_videos: bool = True,
+) -> list[IndexedMedia]:
     root_pairs = tuple(
         (Path(os.path.abspath(root)), _verified_directory(root))
         for root in settings.roots
@@ -145,18 +149,29 @@ def enumerate_indexed_media(settings: EngineSettings) -> list[IndexedMedia]:
     connection = _read_only_index(index_path)
     candidates: list[IndexedMedia] = []
     try:
+        kind_filter = "('image', 'video')" if include_videos else "('image')"
         rows = connection.execute(
             "SELECT path, kind, size, mtime, inode, device FROM files "
-            "WHERE state = 'done' AND kind IN ('image', 'video') ORDER BY id"
+            f"WHERE state = 'done' AND kind IN {kind_filter} "
+            "ORDER BY CASE WHEN kind = 'image' THEN 0 ELSE 1 END, id"
         ).fetchall()
         for row in rows:
             indexed_path = Path(row["path"])
-            if not indexed_path.is_absolute() or indexed_path.is_symlink():
+            if not indexed_path.is_absolute():
+                raise ScanSafetyError("An indexed media path has an uncertain identity")
+            lexical_check = Path(os.path.abspath(indexed_path))
+            if not any(
+                _is_inside(lexical_check, Path(os.path.abspath(configured_root)))
+                or _is_inside(lexical_check, root)
+                for configured_root, root in root_pairs
+            ):
+                continue
+            if indexed_path.is_symlink():
                 raise ScanSafetyError("An indexed media path has an uncertain identity")
             try:
                 actual = indexed_path.resolve(strict=True)
-            except OSError as exc:
-                raise ScanSafetyError("An indexed media file is unavailable; scanning is paused") from exc
+            except OSError:
+                continue
             matched_roots = [
                 (configured_root, root)
                 for configured_root, root in root_pairs
@@ -198,9 +213,8 @@ def enumerate_indexed_media(settings: EngineSettings) -> list[IndexedMedia]:
             if (not stat.S_ISREG(metadata.st_mode)
                     or metadata.st_size != indexed_size
                     or metadata.st_ino != indexed_inode
-                    or metadata.st_dev != indexed_device
                     or abs(metadata.st_mtime_ns - indexed_mtime_ns) > 1_000_000):
-                raise ScanSafetyError("Indexed media changed since DigUp indexed it; scanning is paused")
+                continue
             try:
                 root_id = source_root_id(root)
             except OSError as exc:
@@ -452,7 +466,31 @@ def _wait_for_control(control_path: Path, parent_pid: int) -> None:
         time.sleep(0.5)
 
 
+_RAW_IMAGE_EXTENSIONS = {
+    ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".psd",
+}
+
+
 def _image_frames(path: Path) -> Iterator[tuple[int | None, bytes]]:
+    if path.suffix.casefold() in _RAW_IMAGE_EXTENSIONS:
+        sips = shutil.which("sips")
+        if sips is not None:
+            with tempfile.TemporaryDirectory(prefix="digup-face-raw-") as directory:
+                converted = Path(directory) / "converted.jpg"
+                try:
+                    result = subprocess.run(
+                        [sips, "-s", "format", "jpeg", "-Z", "2048", str(path), "--out", str(converted)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise EnrollmentError("RAW image could not be decoded") from exc
+                if result.returncode == 0 and converted.is_file():
+                    yield None, _read_stable_file(converted, limit=_MAX_IMAGE_BYTES)
+                    return
     yield None, _read_stable_file(path, limit=_MAX_IMAGE_BYTES)
 
 
@@ -563,14 +601,18 @@ def _prepare_detections(
             pose_estimate = _pose(face, config.profile_pose_ratio)
             lighting_mean, lighting_std = _lighting(bgr, face.bbox)
             person_auto_threshold = auto_thresholds.get(matched_person, auto_threshold)
-            status = (
-                "auto"
-                if auto_accept_enabled
+            configured_auto = (
+                config.auto_accept_threshold is not None
+                and score >= config.auto_accept_threshold
+                and (runner_up < 0 or (score - runner_up) >= config.auto_accept_margin)
+            )
+            calibrated_auto = (
+                auto_accept_enabled
                 and isinstance(person_auto_threshold, (int, float))
                 and math.isfinite(person_auto_threshold)
                 and score >= person_auto_threshold
-                else "review"
             )
+            status = "auto" if (calibrated_auto or configured_auto) else "review"
             detection_id = uuid.uuid4().hex
             clamped_x = max(0.0, min(1.0, x / rgb.width))
             clamped_y = max(0.0, min(1.0, y / rgb.height))
@@ -746,7 +788,7 @@ def scan_index(
     }
     _write_scan_state(config, state)
     try:
-        media_files = enumerate_indexed_media(settings)
+        media_files = enumerate_indexed_media(settings, include_videos=config.scan_videos)
         references = _references(config, adapter)
         negatives = _hard_negatives(config, adapter)
         if not references:

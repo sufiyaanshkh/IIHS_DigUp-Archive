@@ -13,3 +13,5 @@ Pillow>=11,<13
 pillow-heif>=1.1,<2
 # AES-GCM encryption for stored biometric embeddings and crops.
 cryptography>=44,<51
+# Local ONNX Runtime inference for optional 512-dim SCRFD + ArcFace face models.
+onnxruntime>=1.20,<2

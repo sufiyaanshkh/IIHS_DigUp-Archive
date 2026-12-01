@@ -122,6 +122,19 @@ def create_router(service: FaceService) -> APIRouter:
         return {"people": service.list_search_people()}
 
     @router.get(
+        "/identified-people",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
+    def identified_people(
+        request: Request,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> dict:
+        record_read(request, actor, "people.identified.viewed")
+        return {"people": service.list_identified_people()}
+
+    @router.get(
         "/scan",
         dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
     )

@@ -286,3 +286,31 @@ class FaceFoundationTests(unittest.TestCase):
             download_models(self.root / "models", manifest=manifest,
                             opener=lambda _url, **_kwargs: io.BytesIO(payload))
         self.assertFalse((self.root / "models" / "test.onnx").exists())
+
+    def test_arcface_profile_manifest_and_noncommercial_gate(self) -> None:
+        from app.faces.adapter import ArcFaceAdapter, FaceModelUnavailable
+
+        manifest = load_manifest(profile="arcface_l")
+        self.assertEqual(manifest["model_id"], "insightface-buffalo-l-scrfd10g-w600k-r50")
+        self.assertEqual(manifest["detector"]["filename"], "det_10g.onnx")
+        self.assertEqual(manifest["recognizer"]["filename"], "w600k_r50.onnx")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS", None)
+            with self.assertRaisesRegex(FaceModelUnavailable, "IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS"):
+                ArcFaceAdapter(self.root / "missing-models")
+        with patch.dict(os.environ, {"IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS": "true"}, clear=False):
+            with self.assertRaisesRegex(FaceModelUnavailable, "not installed"):
+                ArcFaceAdapter(self.root / "missing-models")
+
+    def test_config_parses_model_profile_and_auto_accept_threshold(self) -> None:
+        key = base64.b64encode(b"k" * 32).decode()
+        with patch.dict(os.environ, {
+            "IIHS_FACES_KEY": key,
+            "IIHS_FACES_MODEL": "arcface_l",
+            "IIHS_FACES_AUTO_ACCEPT_THRESHOLD": "0.45",
+            "IIHS_FACES_AUTO_ACCEPT_MARGIN": "0.10",
+        }, clear=False):
+            config = FacesConfig.from_env()
+        self.assertEqual(config.model_profile, "arcface_l")
+        self.assertAlmostEqual(config.auto_accept_threshold, 0.45)
+        self.assertAlmostEqual(config.auto_accept_margin, 0.10)

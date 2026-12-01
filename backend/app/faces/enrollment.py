@@ -22,9 +22,9 @@ from app.faces.crypto import FaceCrypto
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 _MAX_PEOPLE = 1000
 _MAX_PHOTOS_PER_PERSON = 10
-_MAX_PHOTO_BYTES = 50 * 1024 * 1024
+_MAX_PHOTO_BYTES = 80 * 1024 * 1024
 _MAX_CSV_BYTES = 1024 * 1024
-_MAX_IMAGE_PIXELS = 25_000_000
+_MAX_IMAGE_PIXELS = 100_000_000
 _MAX_DIRECTORY_ENTRIES = 10_000
 _NAMESPACE = uuid.UUID("00fbab9d-355e-4be7-80e9-268fa98d34d0")
 
@@ -147,6 +147,7 @@ def _open_image(data: bytes):
         raise EnrollmentError("Pillow, pillow-heif, OpenCV, and NumPy are required for enrollment") from exc
 
     pillow_heif.register_heif_opener()
+    Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
     try:
         with Image.open(io.BytesIO(data)) as source:
             if source.width * source.height > _MAX_IMAGE_PIXELS:
@@ -400,6 +401,8 @@ def prepare_enrollment(
                 reason = None
                 embedding = None
                 crop = None
+                lighting_mean: float | None = None
+                lighting_std: float | None = None
                 face = detections[0] if len(detections) == 1 else None
                 if len(detections) == 0:
                     photo_status, reason = "no_face", "no_face_detected"

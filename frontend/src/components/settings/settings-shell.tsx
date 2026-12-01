@@ -47,8 +47,7 @@ export function SettingsShell() {
   const selectionHandled = useCallback(() => setEnrollmentSelection(null), []);
 
   const loadSettings = useCallback(async () => {
-    const [settings, code] = await Promise.all([settingsApi.all(), settingsApi.code()]);
-    return { ...settings, code };
+    return settingsApi.all();
   }, []);
 
   const refresh = useCallback(async () => {
@@ -56,10 +55,17 @@ export function SettingsShell() {
     try {
       const settings = await loadSettings();
       setData(settings);
-      const [locations, storageInfo] = await Promise.allSettled([settingsApi.volumes(), settingsApi.storage()]);
+      const [locations, storageInfo, codeInfo] = await Promise.allSettled([
+        settingsApi.volumes(),
+        settingsApi.storage(),
+        settingsApi.code(),
+      ]);
       if (locations.status === "fulfilled") setVolumes(locations.value.volumes);
       if (storageInfo.status === "fulfilled") setStorage(storageInfo.value);
       else setStorage(null);
+      if (codeInfo.status === "fulfilled") {
+        setData((current) => current ? { ...current, code: codeInfo.value } : current);
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Settings could not be loaded.");
     } finally {
@@ -73,9 +79,17 @@ export function SettingsShell() {
       try {
         const settings = await loadSettings();
         if (active) setData(settings);
-        const [locations, storageInfo] = await Promise.allSettled([settingsApi.volumes(), settingsApi.storage()]);
+        if (active) setLoading(false);
+        const [locations, storageInfo, codeInfo] = await Promise.allSettled([
+          settingsApi.volumes(),
+          settingsApi.storage(),
+          settingsApi.code(),
+        ]);
         if (active && locations.status === "fulfilled") setVolumes(locations.value.volumes);
         if (active) setStorage(storageInfo.status === "fulfilled" ? storageInfo.value : null);
+        if (active && codeInfo.status === "fulfilled") {
+          setData((current) => current ? { ...current, code: codeInfo.value } : current);
+        }
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : "Settings could not be loaded.");
       } finally {

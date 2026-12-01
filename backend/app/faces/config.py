@@ -34,12 +34,17 @@ class FacesConfig:
     profile_pose_ratio: float = 0.35
     same_person_min_similarity: float = 0.45
     duplicate_warning_similarity: float = 0.75
+    model_profile: str = "yunet_sface"
+    auto_accept_threshold: float | None = None
+    auto_accept_margin: float = 0.08
+    scan_videos: bool = True
 
     @classmethod
     def from_env(cls) -> FacesConfig:
         raw_key = os.getenv("IIHS_FACES_KEY", "")
+        normalized_key = raw_key.replace("+", "-").replace("/", "_")
         try:
-            key = base64.b64decode(raw_key, altchars=b"-_", validate=True)
+            key = base64.b64decode(normalized_key, altchars=b"-_", validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ValueError("IIHS_FACES_KEY must be a base64-encoded 32-byte key") from exc
         if len(key) != 32:
@@ -76,6 +81,19 @@ class FacesConfig:
         duplicate_similarity = _env_float(
             "IIHS_FACES_DUPLICATE_WARNING_SIMILARITY", 0.75, minimum=-1.0, maximum=1.0
         )
+        model_profile = os.getenv("IIHS_FACES_MODEL", "yunet_sface").strip().lower() or "yunet_sface"
+        if model_profile not in ("yunet_sface", "arcface_l"):
+            raise ValueError("IIHS_FACES_MODEL must be 'yunet_sface' or 'arcface_l'")
+        raw_auto = os.getenv("IIHS_FACES_AUTO_ACCEPT_THRESHOLD", "").strip()
+        auto_accept_threshold = (
+            _env_float("IIHS_FACES_AUTO_ACCEPT_THRESHOLD", 0.5, minimum=0.0, maximum=1.0)
+            if raw_auto else None
+        )
+        auto_accept_margin = _env_float("IIHS_FACES_AUTO_ACCEPT_MARGIN", 0.08, minimum=0.0, maximum=1.0)
+        raw_scan_videos = os.getenv("IIHS_FACES_SCAN_VIDEOS", "true").strip().lower()
+        if raw_scan_videos not in _TRUE_VALUES | _FALSE_VALUES:
+            raise ValueError("IIHS_FACES_SCAN_VIDEOS must be a boolean")
+        scan_videos = raw_scan_videos in _TRUE_VALUES
         data_dir = Path(os.getenv("IIHS_FACES_DIR", str(PROJECT_ROOT / "var" / "faces"))).expanduser()
         return cls(
             data_dir=data_dir.resolve(),
@@ -90,6 +108,10 @@ class FacesConfig:
             profile_pose_ratio=profile_pose_ratio,
             same_person_min_similarity=same_person_similarity,
             duplicate_warning_similarity=duplicate_similarity,
+            model_profile=model_profile,
+            auto_accept_threshold=auto_accept_threshold,
+            auto_accept_margin=auto_accept_margin,
+            scan_videos=scan_videos,
         )
 
 

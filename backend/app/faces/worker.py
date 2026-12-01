@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.core.engine_config import EngineSettings
-from app.faces.adapter import FaceModelUnavailable, YuNetSFaceAdapter
+from app.faces.adapter import FaceModelUnavailable, create_adapter
 from app.faces.config import FacesConfig
 from app.faces.scanner import (
     _read_control,
@@ -43,10 +43,7 @@ def main() -> None:
     )
     try:
         priority_lowered = set_worker_priority(config)
-        adapter = YuNetSFaceAdapter(
-            config.model_dir,
-            confidence_threshold=config.detector_floor_score,
-        )
+        adapter = create_adapter(config)
     except FaceModelUnavailable as exc:
         state = _scan_state(config)
         state.update({

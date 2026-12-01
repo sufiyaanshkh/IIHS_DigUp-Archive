@@ -262,6 +262,9 @@ export const facesApi = {
   searchPeople: async () => (await request<{
     people: Array<Pick<FacePerson, "id" | "display_name">>;
   }>("/api/faces/search-people")).people,
+  identifiedPeople: async () => (await request<{
+    people: Array<{ id: string; name: string; count: number }>;
+  }>("/api/faces/identified-people")).people,
   preview: (root_id: string, relative_path: string) => request<EnrollmentJob>(
     "/api/faces/enrollment/preview",
     json("POST", { root_id, relative_path }),

@@ -74,4 +74,9 @@ export const archiveApi = {
     true,
   ),
   mediaStreamUrl: (handle: string) => `/api/media/${encodeURIComponent(handle)}/stream`,
+  openLocal: (handle: string) => request<{ opened: boolean }>(
+    `/api/media/${encodeURIComponent(handle)}/open-local`,
+    { method: "POST" },
+    true,
+  ),
 };

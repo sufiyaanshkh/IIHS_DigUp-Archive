@@ -75,14 +75,21 @@ def create_local_user(
     return user_id
 
 
-def check_rate_limit(db: sqlite3.Connection, category: str, client: str) -> bool:
+def check_rate_limit(
+    db: sqlite3.Connection,
+    category: str,
+    client: str,
+    *,
+    limit: int = 20,
+    window_seconds: int = 900,
+) -> bool:
     key = hashlib.sha256(f"{category}:{client}".encode()).hexdigest()
     now = int(time.time())
     db.execute("BEGIN IMMEDIATE")
     try:
         db.execute("DELETE FROM local_auth_attempts WHERE window_start < ?", (now - 900,))
         row = db.execute("SELECT attempts,window_start FROM local_auth_attempts WHERE key=?", (key,)).fetchone()
-        if row and row["window_start"] > now - 900:
+        if row and row["window_start"] > now - window_seconds:
             attempts = row["attempts"] + 1
             db.execute("UPDATE local_auth_attempts SET attempts=? WHERE key=?", (attempts, key))
         else:
@@ -90,7 +97,7 @@ def check_rate_limit(db: sqlite3.Connection, category: str, client: str) -> bool
             db.execute("INSERT OR REPLACE INTO local_auth_attempts(key,attempts,window_start) VALUES(?,?,?)",
                        (key, attempts, now))
         db.commit()
-        return attempts <= 20
+        return attempts <= limit
     except sqlite3.Error:
         db.rollback()
         raise

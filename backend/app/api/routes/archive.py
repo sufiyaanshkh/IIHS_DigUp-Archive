@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import os
+import shutil
 import stat
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, time, timedelta, timezone
 from collections import Counter
 from contextlib import closing
@@ -150,7 +154,11 @@ async def search(body: SearchRequest, request: Request,
 async def _person_search(body: SearchRequest, request: Request, session: AuthenticatedSession) -> dict:
     audit_action(request, session, "faces.person_search")
     if not check_rate_limit(
-        request.state.auth_db, "faces_person_search", session.session_id
+        request.state.auth_db,
+        "faces_person_search_v2",
+        session.session_id,
+        limit=120,
+        window_seconds=60,
     ):
         raise HTTPException(status_code=429, detail="Too many person searches; try again later")
 
@@ -987,6 +995,47 @@ def media_stream(handle: str, request: Request,
     return FileResponse(reference.path, media_type=media_type, headers={
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
     })
+
+
+@router.post("/media/{handle}/open-local")
+def media_open_local(
+    handle: str,
+    request: Request,
+    session: AuthenticatedSession = Depends(current_session),
+    _csrf: None = Depends(require_csrf),
+):
+    from app.settings.native_picker import _local_origin
+
+    try:
+        if request.client is None or not ipaddress.ip_address(request.client.host).is_loopback:
+            raise HTTPException(status_code=403, detail="Opening files locally is available on this machine only")
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="Opening files locally is available on this machine only") from exc
+    if os.getenv("IIHS_NATIVE_FOLDER_PICKER") != "1" or not _local_origin(request.app.state.settings.public_origin):
+        raise HTTPException(status_code=503, detail="Opening files locally is disabled; enable it only for a local desktop deployment")
+    try:
+        reference = _authorized_media(request, handle, session)
+    except MediaNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MediaForbidden as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    if not reference.path.is_file():
+        raise HTTPException(status_code=404, detail="Media source is unavailable")
+    try:
+        if sys.platform == "darwin":
+            opener = shutil.which("open") or "/usr/bin/open"
+            subprocess.Popen([opener, str(reference.path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform == "win32":
+            os.startfile(str(reference.path))  # type: ignore[attr-defined]
+        else:
+            opener = shutil.which("xdg-open")
+            if opener is None:
+                raise HTTPException(status_code=503, detail="Local file viewer is unavailable on this system")
+            subprocess.Popen([opener, str(reference.path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Could not open the file in the local viewer") from exc
+    audit_action(request, session, "archive.media_opened_local")
+    return {"opened": True}
 
 
 def _preview_response(path: Path) -> FileResponse:

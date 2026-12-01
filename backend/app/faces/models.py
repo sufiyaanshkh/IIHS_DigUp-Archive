@@ -21,26 +21,46 @@ class ModelDownloadError(RuntimeError):
     """A pinned model could not be verified and installed."""
 
 
-def load_manifest(path: Path = MANIFEST_PATH) -> dict:
+def load_manifest(path: Path = MANIFEST_PATH, *, profile: str = "yunet_sface") -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != 1 or not isinstance(manifest.get("model_id"), str):
         raise ValueError("Invalid face model manifest")
+    if profile == "yunet_sface":
+        for role in ("detector", "recognizer"):
+            model = manifest.get(role)
+            if not isinstance(model, dict):
+                raise ValueError(f"Missing {role} model in face model manifest")
+            filename = model.get("filename")
+            parsed_url = urlparse(model.get("url", ""))
+            if (not isinstance(filename, str) or Path(filename).name != filename
+                    or parsed_url.scheme != "https" or parsed_url.hostname != _MODEL_HOST
+                    or not isinstance(model.get("sha256"), str) or not _SHA256.fullmatch(model["sha256"])
+                    or not isinstance(model.get("size"), int) or model["size"] <= 0):
+                raise ValueError(f"Invalid {role} model entry in face model manifest")
+        return manifest
+    profiles = manifest.get("profiles")
+    selected = profiles.get(profile) if isinstance(profiles, dict) else None
+    if not isinstance(selected, dict) or not isinstance(selected.get("model_id"), str):
+        raise ValueError(f"Unknown face model profile: {profile}")
     for role in ("detector", "recognizer"):
-        model = manifest.get(role)
+        model = selected.get(role)
         if not isinstance(model, dict):
-            raise ValueError(f"Missing {role} model in face model manifest")
+            raise ValueError(f"Missing {role} model in face model profile {profile}")
         filename = model.get("filename")
-        parsed_url = urlparse(model.get("url", ""))
         if (not isinstance(filename, str) or Path(filename).name != filename
-                or parsed_url.scheme != "https" or parsed_url.hostname != _MODEL_HOST
                 or not isinstance(model.get("sha256"), str) or not _SHA256.fullmatch(model["sha256"])
                 or not isinstance(model.get("size"), int) or model["size"] <= 0):
-            raise ValueError(f"Invalid {role} model entry in face model manifest")
-    return manifest
+            raise ValueError(f"Invalid {role} model entry in face model profile {profile}")
+    return selected
 
 
-def model_paths(model_dir: Path, manifest: dict | None = None) -> tuple[Path, Path]:
-    loaded = manifest or load_manifest()
+def model_paths(
+    model_dir: Path,
+    manifest: dict | None = None,
+    *,
+    profile: str = "yunet_sface",
+) -> tuple[Path, Path]:
+    loaded = manifest or load_manifest(profile=profile)
     return model_dir / loaded["detector"]["filename"], model_dir / loaded["recognizer"]["filename"]
 
 

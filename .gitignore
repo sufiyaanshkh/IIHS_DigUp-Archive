@@ -37,3 +37,6 @@ frontend/screenshots/
 
 # Build
 .build/
+
+# Local face test data (keep outside repo)
+facial_test/

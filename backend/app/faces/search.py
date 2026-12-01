@@ -392,7 +392,6 @@ def attach_current_index_paths(
                     row["kind"] == appearance["kind"]
                     and int(row["size"]) == metadata.st_size
                     and int(row["inode"]) == metadata.st_ino
-                    and int(row["device"]) == metadata.st_dev
                     and abs(
                         metadata.st_mtime_ns
                         - round(float(row["mtime"]) * 1_000_000_000)
