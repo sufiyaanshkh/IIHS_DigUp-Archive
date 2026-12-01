@@ -250,6 +250,28 @@ def _lighting(bgr, bbox: tuple[float, float, float, float]) -> tuple[float, floa
         raise EnrollmentError("Face lighting metrics could not be calculated") from exc
 
 
+def _filter_enrollment_detections(detections, config: FacesConfig):
+    """Filter low-confidence detector floor noise and tiny background faces."""
+    if len(detections) <= 1:
+        return detections
+    strong = tuple(
+        face for face in detections if float(face.score) >= config.min_detector_score
+    )
+    if not strong:
+        return (max(detections, key=lambda face: float(face.score)),)
+    if len(strong) == 1:
+        return strong
+    areas = [max(0.0, float(f.bbox[2])) * max(0.0, float(f.bbox[3])) for f in strong]
+    max_area = max(areas)
+    primary = tuple(
+        face
+        for face, area in zip(strong, areas)
+        if min(max(0.0, float(face.bbox[2])), max(0.0, float(face.bbox[3]))) >= config.min_face_size
+        or (max_area > 0.0 and area >= 0.15 * max_area)
+    )
+    return primary if primary else strong
+
+
 def prepare_enrollment(
     root: Path,
     *,
@@ -395,7 +417,7 @@ def prepare_enrollment(
                 digest = hashlib.sha256(raw).hexdigest()
                 rgb, image = _open_image(raw)
                 sharpness = _sharpness(image)
-                detections = _detect(adapter, image)
+                detections = _filter_enrollment_detections(_detect(adapter, image), config)
                 photo_result["face_count"] = len(detections)
                 photo_status = "ok"
                 reason = None

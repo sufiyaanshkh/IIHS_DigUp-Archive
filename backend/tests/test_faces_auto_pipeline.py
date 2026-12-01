@@ -6,7 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+from app.faces.adapter import DetectedFace
+from app.faces.config import FacesConfig
+from app.faces.db import initialize as init_db
+from app.faces.enrollment import _filter_enrollment_detections
 from app.faces.enrollment_watcher import EnrollmentWatcher
+from app.faces.scanner import _write_scan_state
+from app.faces.service import FaceService
 
 
 class FacesAutoPipelineTests(unittest.TestCase):
@@ -57,6 +63,74 @@ class FacesAutoPipelineTests(unittest.TestCase):
         asyncio.run(watcher.poll_once())
         asyncio.run(watcher.poll_once())
         cb.assert_not_awaited()
+
+    def test_enrollment_filters_low_confidence_noise_and_tiny_background_face(self) -> None:
+        config = FacesConfig(
+            data_dir=self.tmp / "faces",
+            model_dir=self.tmp / "models",
+            encryption_key=b"k" * 32,
+            min_face_size=80,
+            min_detector_score=0.8,
+        )
+        primary = DetectedFace(bbox=(100.0, 100.0, 220.0, 220.0), landmarks=(), score=0.95)
+        floor_noise = DetectedFace(bbox=(10.0, 10.0, 40.0, 40.0), landmarks=(), score=0.22)
+        tiny_bg = DetectedFace(bbox=(12.0, 12.0, 32.0, 32.0), landmarks=(), score=0.86)
+        second_person = DetectedFace(bbox=(360.0, 100.0, 200.0, 200.0), landmarks=(), score=0.91)
+
+        self.assertEqual(
+            _filter_enrollment_detections((primary, floor_noise), config),
+            (primary,),
+        )
+        self.assertEqual(
+            _filter_enrollment_detections((primary, tiny_bg), config),
+            (primary,),
+        )
+        self.assertEqual(
+            _filter_enrollment_detections((primary, second_person), config),
+            (primary, second_person),
+        )
+        weak = DetectedFace(bbox=(100.0, 100.0, 140.0, 140.0), landmarks=(), score=0.45)
+        self.assertEqual(
+            _filter_enrollment_detections((weak, floor_noise), config),
+            (weak,),
+        )
+
+    def test_monitor_scan_preserves_clean_safety_pause_message(self) -> None:
+        config = FacesConfig(
+            data_dir=self.tmp / "faces-mon",
+            model_dir=self.tmp / "models-mon",
+            encryption_key=b"k" * 32,
+        )
+        init_db(config)
+        service = FaceService(config=config)
+        _write_scan_state(
+            config,
+            {
+                "job_id": "job-1",
+                "state": "paused",
+                "message": "No consented, active enrollment references match this model",
+                "done": 0,
+                "total": 0,
+                "detections": 0,
+                "errors": 1,
+                "finished_at": "2026-12-01T10:00:00+00:00",
+            },
+        )
+
+        class _DoneProcess:
+            def poll(self):
+                return 0
+
+            def wait(self):
+                return 0
+
+        asyncio.run(service._monitor_scan(_DoneProcess(), "job-1"))  # type: ignore[arg-type]
+        state = service._scan_state()
+        self.assertEqual(state["state"], "paused")
+        self.assertEqual(
+            state["message"],
+            "No consented, active enrollment references match this model",
+        )
 
 
 if __name__ == "__main__":

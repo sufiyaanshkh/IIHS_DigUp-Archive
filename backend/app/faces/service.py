@@ -968,11 +968,18 @@ class FaceService:
                 await asyncio.sleep(0.5)
             return_code = await asyncio.to_thread(process.wait)
             state = self._scan_state()
+            safety_paused = (
+                return_code == 0
+                and state.get("state") == "paused"
+                and state.get("finished_at") is not None
+                and bool(state.get("message"))
+            )
             if (state.get("job_id") == job_id
+                    and not safety_paused
                     and state.get("state") in {"queued", "scanning", "paused"}):
                 state.update({
                     "state": "failed",
-                    "message": "Media scan worker exited before completing",
+                    "message": state.get("message") or "Media scan worker exited before completing",
                     "errors": int(state.get("errors", 0)) + 1,
                     "finished_at": _utc_now(),
                 })
