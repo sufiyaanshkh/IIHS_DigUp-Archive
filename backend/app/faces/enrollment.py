@@ -20,7 +20,7 @@ from app.faces.crypto import FaceCrypto
 
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
-_MAX_PEOPLE = 1000
+_MAX_PEOPLE = max(1, min(20000, int(os.getenv("IIHS_FACES_MAX_PEOPLE", "5000"))))
 _MAX_PHOTOS_PER_PERSON = 10
 _MAX_PHOTO_BYTES = 80 * 1024 * 1024
 _MAX_CSV_BYTES = 1024 * 1024

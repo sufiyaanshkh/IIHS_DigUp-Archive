@@ -23,7 +23,7 @@ export function RegisterForm() {
     setNotice("");
     try {
       await authApi.register(values.fullName, values.email, values.password);
-      setNotice("Account created. An administrator must approve it before you can sign in.");
+      setNotice("Account request submitted. A Super Admin will review, assign your role, and approve access before you can sign in.");
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : "Account could not be created.");
     } finally {
@@ -40,7 +40,7 @@ export function RegisterForm() {
       <PasswordField label="Confirm password" autoComplete="new-password" placeholder="Re-enter your password" {...register("confirmPassword")} error={errors.confirmPassword?.message} />
       <div className="auth-check-row"><label className="auth-check"><input type="checkbox" {...register("terms")} /><span>I acknowledge the terms of use and privacy notice.</span></label>{errors.terms ? <span className="auth-field-error" role="alert">{errors.terms.message}</span> : null}</div>
       <AuthSubmit loading={loading}>Create account</AuthSubmit>
-    </form> : enabled === false ? <DemoNotice>Demo registration is not enabled. Contact an administrator.</DemoNotice> : null}
+    </form> : enabled === false ? <DemoNotice>Self-registration is currently turned off. Contact a Super Admin to enable account requests.</DemoNotice> : null}
     {notice ? <DemoNotice>{notice}</DemoNotice> : null}
     <p className="auth-switch">Already have an account? <Link href="/" className="auth-text-link">Sign in</Link></p>
   </div>;

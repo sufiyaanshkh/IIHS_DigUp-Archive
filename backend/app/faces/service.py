@@ -168,7 +168,111 @@ class FaceService:
             await asyncio.sleep(24 * 60 * 60)
 
     async def _resume_in_background(self) -> None:
+        await self.resume_interrupted_enrollment()
         await self.resume_interrupted_scan()
+
+    def _save_pending_enrollment(
+        self,
+        *,
+        root_id: str,
+        relative_path: str,
+        actor_user_id: str,
+        root_path: Path | None = None,
+    ) -> None:
+        payload = json.dumps(
+            {
+                "root_id": root_id,
+                "relative_path": relative_path,
+                "actor_user_id": actor_user_id,
+                "root_path": str(root_path) if root_path is not None else "",
+            },
+            separators=(",", ":"),
+        )
+        with connect(self.config) as connection:
+            connection.execute(
+                "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('pending_enrollment',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                (payload, _utc_now()),
+            )
+            connection.commit()
+
+    def _clear_pending_enrollment(self) -> None:
+        with connect(self.config) as connection:
+            connection.execute("DELETE FROM pipeline_meta WHERE key='pending_enrollment'")
+            connection.commit()
+
+    async def resume_interrupted_enrollment(self) -> None:
+        if not self.is_enabled() or self.database_path is None:
+            return
+        try:
+            with connect(self.config) as connection:
+                row = connection.execute(
+                    "SELECT value FROM pipeline_meta WHERE key='pending_enrollment'"
+                ).fetchone()
+            if row is None:
+                return
+            saved = json.loads(row["value"])
+            raw_root_path = str(saved.get("root_path", "")).strip()
+            relative_path = str(saved.get("relative_path", ""))
+            actor_user_id = str(saved.get("actor_user_id", "system:enrollment-resume"))
+            if not raw_root_path:
+                self._clear_pending_enrollment()
+                return
+            root_path = Path(raw_root_path).resolve()
+            if not root_path.is_dir():
+                return
+            root_identity = hashlib.sha256(
+                os.path.normcase(str(root_path)).encode("utf-8")
+            ).hexdigest()
+            async with self._job_lock:
+                job_id = uuid.uuid4().hex
+                job = _EnrollmentJob(
+                    id=job_id,
+                    actor_user_id=actor_user_id,
+                    root_path=root_path,
+                    root_identity=root_identity,
+                    relative_path=relative_path or root_path.name,
+                )
+                self._jobs[job_id] = job
+                job.task = asyncio.create_task(self._run_preview(job))
+            if job.task is not None:
+                await job.task
+                if job.state == "ready":
+                    edits = [
+                        {
+                            "folder": p.folder,
+                            "skip": False,
+                            "status": "active",
+                            "employee_id": p.employee_id,
+                            "email": p.email,
+                            "consent_state": "lawful_basis",
+                            "consent_at": _utc_now(),
+                            "notice_version": "internal-directory",
+                            "consent_basis_note": "IIHS employee directory",
+                            "exclude_photos": [],
+                        }
+                        for p in job.people
+                        if not p.skipped and p.usable_photos > 0
+                    ]
+                    if edits:
+                        await asyncio.to_thread(
+                            self.apply_enrollment,
+                            job_id=job.id,
+                            actor_user_id=actor_user_id,
+                            request_id=None,
+                            edits=edits,
+                        )
+                        self._clear_pending_enrollment()
+                        try:
+                            await self.start_scan(rescan_all=False)
+                        except (ScanConflict, EnrollmentUnavailable, KeyError, OSError, sqlite3.Error):
+                            pass
+                    else:
+                        self._clear_pending_enrollment()
+                else:
+                    self._clear_pending_enrollment()
+        except Exception:
+            log.warning("Could not resume interrupted facial enrollment", exc_info=True)
 
     @staticmethod
     def _log_resume_failure(task: asyncio.Task) -> None:
@@ -216,6 +320,17 @@ class FaceService:
         ).fetchone()
         if row is not None and row["value"] == "true":
             raise EnrollmentUnavailable("Face indexing is disabled")
+
+    def _enrollment_summary(self) -> dict:
+        if not self._jobs:
+            return {"state": "idle", "done": 0, "total": 0, "relative_path": None}
+        latest = list(self._jobs.values())[-1]
+        return {
+            "state": latest.state,
+            "done": latest.done,
+            "total": latest.total,
+            "relative_path": latest.relative_path,
+        }
 
     def status(self) -> dict:
         if self.database_path is None:
@@ -971,6 +1086,15 @@ class FaceService:
                 relative_path=safe_relative_path,
             )
             self._jobs[job_id] = job
+            try:
+                self._save_pending_enrollment(
+                    root_id=root_id,
+                    relative_path=relative_path,
+                    actor_user_id=actor_user_id,
+                    root_path=root_path,
+                )
+            except (OSError, sqlite3.Error):
+                pass
             job.task = asyncio.create_task(self._run_preview(job))
             return self._job_public(job)
 
@@ -1141,6 +1265,15 @@ class FaceService:
                 raise FaceCryptoError("Encrypted enrollment embedding contains invalid values")
             result.append((row["id"], tuple(vector)))
         return result
+
+    def latest_enrollment_job(self, actor_user_id: str) -> dict | None:
+        self._expire_jobs()
+        if not self._jobs:
+            return None
+        for job in reversed(list(self._jobs.values())):
+            if job.actor_user_id == actor_user_id or job.state in {"queued", "running", "ready"}:
+                return self._job_public(job)
+        return None
 
     def get_job(self, job_id: str, actor_user_id: str) -> dict | None:
         self._expire_jobs()

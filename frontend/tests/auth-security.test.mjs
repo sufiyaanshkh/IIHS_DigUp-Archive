@@ -50,3 +50,12 @@ test("archive write refreshes a cached CSRF token once after a 403", async () =>
     global.fetch = originalFetch;
   }
 });
+
+test("Next headers include a Content-Security-Policy header", async () => {
+  const config = loadSource("next.config.ts").default;
+  const [{ headers }] = await config.headers();
+  const values = Object.fromEntries(headers.map(({ key, value }) => [key, value]));
+  assert.match(values["Content-Security-Policy"] ?? "", /default-src 'self'/);
+  assert.match(values["Content-Security-Policy"] ?? "", /frame-ancestors 'none'/);
+  assert.match(values["Content-Security-Policy"] ?? "", /object-src 'none'/);
+});

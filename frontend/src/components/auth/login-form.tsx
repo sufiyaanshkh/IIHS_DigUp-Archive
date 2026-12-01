@@ -33,7 +33,7 @@ export function LoginForm({ errorCode }: { errorCode?: string }) {
     <AuthHeading eyebrow="WELCOME BACK" title="Sign in to your archive" description="Use your IIHS account or local demo account." />
     <MicrosoftButton loading={loading} onClick={() => {
       setLoading(true);
-      window.location.assign("/auth/microsoft/start");
+      window.location.replace("/auth/microsoft/start");
     }} />
     <AuthDivider />
     <form className="auth-form" onSubmit={submit}>
@@ -42,6 +42,14 @@ export function LoginForm({ errorCode }: { errorCode?: string }) {
       <AuthSubmit loading={loading}>Sign in</AuthSubmit>
     </form>
     {error ? <DemoNotice kind="error">{error}</DemoNotice> : null}
-    <p className="auth-switch"><Link href="/register" className="auth-text-link">Create a demo account</Link></p>
+    <div className="mt-5 border-t border-rule-grey/35 pt-4 text-center">
+      <Link
+        href="/register"
+        className="inline-flex h-10 w-full items-center justify-center rounded-md border border-brick/35 bg-white px-4 text-sm font-medium text-brick transition-colors hover:bg-sand-light focus-visible:outline-2 focus-visible:outline-brick"
+      >
+        Create an account
+      </Link>
+      <p className="mt-2 text-xs text-ink/55">New accounts are reviewed and approved by an administrator.</p>
+    </div>
   </div>;
 }

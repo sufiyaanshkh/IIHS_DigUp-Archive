@@ -7,6 +7,7 @@ export type PersonSearchFilters = {
   people?: string[];
   people_mode?: "all" | "any";
   exclude_people?: string[];
+  natural_people?: boolean;
   offset?: number;
   modified_from?: string;
   modified_to?: string;
@@ -16,6 +17,7 @@ export type FaceOverlayItem = {
   name: string;
   bbox: [number, number, number, number];
   frame_ms: number | null;
+  confidence?: number | null;
 };
 
 export type SearchHit = {

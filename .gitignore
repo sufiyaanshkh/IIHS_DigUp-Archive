@@ -40,3 +40,7 @@ frontend/screenshots/
 
 # Local face test data (keep outside repo)
 facial_test/
+
+# Local backups and migration bundles (never commit)
+backups/
+iihs-migration-bundle*.tar.gz

@@ -19,6 +19,7 @@ import { parseFaceSearchUrl, personSearchBanner, replaceFaceSearchUrl } from "@/
 export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const query = useSearchStore((state) => state.query);
   const mode = useSearchStore((state) => state.mode);
+  const naturalPeople = useSearchStore((state) => state.naturalPeople);
   const setQuery = useSearchStore((state) => state.setQuery);
   const people = useSearchStore((state) => state.people);
   const excludePeople = useSearchStore((state) => state.excludePeople);
@@ -51,9 +52,37 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
     queryKey: ["face-search-status"],
     queryFn: facesApi.status,
     enabled: canSearchPeople,
+    refetchInterval: (state) => (
+      ["queued", "scanning", "paused"].includes(state.state.data?.scan?.state ?? "")
+      || ["queued", "running"].includes(state.state.data?.enrollment?.state ?? "")
+    ) ? 2_500 : 15_000,
     retry: false,
   });
+  const startFaceScan = useMutation({
+    mutationFn: () => facesApi.scan({ rescan_all: false }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["face-search-status"] }),
+  });
+  const stopFaceScan = useMutation({
+    mutationFn: () => facesApi.stopScan(),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["face-search-status"] }),
+  });
   const facesEnabled = canSearchPeople && faceStatus.data?.enabled === true;
+  const activeEnrollment = useQuery({
+    queryKey: ["face-active-enrollment"],
+    queryFn: facesApi.activeEnrollment,
+    enabled: facesEnabled,
+    refetchInterval: (state) => ["queued", "running"].includes(state.state.data?.state ?? "") ? 2_500 : 15_000,
+    retry: false,
+  });
+  const mergedFaceStatus = faceStatus.data ? {
+    ...faceStatus.data,
+    enrollment: activeEnrollment.data ? {
+      state: activeEnrollment.data.state,
+      done: activeEnrollment.data.progress.done,
+      total: activeEnrollment.data.progress.total,
+      relative_path: activeEnrollment.data.relative_path,
+    } : undefined,
+  } : undefined;
   const facePeopleQuery = useQuery({
     queryKey: ["face-search-people"],
     queryFn: facesApi.searchPeople,
@@ -73,10 +102,12 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
     && ["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role);
   const activePeople = faceControlsEnabled ? people : [];
   const activeExcludedPeople = faceControlsEnabled ? excludePeople : [];
-  const personFilters = activePeople.length || activeExcludedPeople.length ? {
+  const activeNaturalPeople = faceControlsEnabled && naturalPeople && mode === "hybrid";
+  const personFilters = activePeople.length || activeExcludedPeople.length || activeNaturalPeople ? {
     people: activePeople,
     people_mode: peopleMode,
     exclude_people: activeExcludedPeople,
+    ...(activeNaturalPeople ? { natural_people: true } : {}),
   } : undefined;
   const urlState = useMemo(() => ({ people, excludePeople, peopleMode }), [people, excludePeople, peopleMode]);
 
@@ -285,6 +316,10 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
           onBackfillChange={(enabled) => setBackfill.mutate(enabled)}
           indexingBusy={startIndexing.isPending || stopIndexing.isPending || setBackfill.isPending}
           facesEnabled={faceControlsEnabled}
+          faceStatus={mergedFaceStatus}
+          faceScanBusy={startFaceScan.isPending || stopFaceScan.isPending}
+          onStartFaceScan={() => startFaceScan.mutate()}
+          onStopFaceScan={() => stopFaceScan.mutate()}
           facePeople={facePeople}
           selectedPeople={people}
           excludedPeople={excludePeople}

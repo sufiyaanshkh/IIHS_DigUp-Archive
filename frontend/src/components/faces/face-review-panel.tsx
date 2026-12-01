@@ -1,6 +1,8 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
+import { ArrowLeft } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { facesApi, type FaceReviewItem } from "@/lib/faces-api";
@@ -90,7 +92,10 @@ export function FaceReviewPanel() {
 
   return <section className="mx-auto w-full max-w-6xl space-y-4 p-4 sm:p-6">
     <header>
-      <h1 className="text-xl font-semibold text-ink">People review queue</h1>
+      <Link href="/archive" className="inline-flex items-center gap-2 text-xs font-medium text-ink/60 transition-colors hover:text-brick">
+        <ArrowLeft aria-hidden="true" className="size-4" /> Back to archive
+      </Link>
+      <h1 className="mt-3 text-xl font-semibold text-ink">People review queue</h1>
       <p className="mt-1 text-sm leading-6 text-ink/60">
         Review uncertain matches in priority order. Confirmed detections may add a diverse encrypted reference; rejected matches are retained as encrypted hard negatives.
       </p>

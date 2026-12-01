@@ -12,7 +12,7 @@ async function request<T>(path: string, init?: RequestInit, csrf = false): Promi
   if (csrf && response.status === 403) {
     response = await send(await authApi.refreshCsrfHeaders());
   }
-  if (response.status === 401 && typeof window !== "undefined") window.location.assign("/");
+  if (response.status === 401 && typeof window !== "undefined") window.location.replace("/");
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
     try {

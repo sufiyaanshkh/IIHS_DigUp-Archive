@@ -28,10 +28,11 @@ def faces_for_media(
     relative_path: str,
     size: int,
     mtime_ns: int,
+    include_confidence: bool = False,
 ) -> list[dict]:
     with connect(config) as connection:
         rows = connection.execute(
-            "SELECT d.bbox,d.frame_ms,p.id,p.display_name FROM detections d "
+            "SELECT d.bbox,d.frame_ms,d.match_score,p.id,p.display_name FROM detections d "
             "JOIN media_files m ON m.id=d.media_id "
             "JOIN people p ON p.id=d.person_id "
             "WHERE m.root_id=? AND m.relative_path=? AND m.size=? AND m.mtime_ns=? "
@@ -60,12 +61,15 @@ def faces_for_media(
         if item in seen:
             continue
         seen.add(item)
-        faces.append({
+        entry = {
             "person_id": row["id"],
             "name": row["display_name"],
             "bbox": bbox,
             "frame_ms": row["frame_ms"],
-        })
+        }
+        if include_confidence and isinstance(row["match_score"], (int, float)):
+            entry["confidence"] = round(max(0.0, min(1.0, float(row["match_score"]))) * 100, 1)
+        faces.append(entry)
     return faces
 
 

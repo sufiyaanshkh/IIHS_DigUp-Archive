@@ -575,6 +575,10 @@ def _prepare_detections(
         and -1 <= value["auto_accept"] <= 1
     }
     auto_accept_enabled = calibration.get("auto_accept_enabled") is True
+    spotted_video_people: set[str] = set()
+    target_video_people = (
+        {person_id} if person_id is not None else {ref[0] for ref in references}
+    )
     for frame_ms, data in frames:
         rgb, bgr = _open_image(data)
         sharpness = _sharpness(bgr)
@@ -598,6 +602,8 @@ def _prepare_detections(
                 continue
             if person_id is not None and matched_person != person_id:
                 continue
+            if media.kind == "video" and matched_person in spotted_video_people:
+                continue
             pose_estimate = _pose(face, config.profile_pose_ratio)
             lighting_mean, lighting_std = _lighting(bgr, face.bbox)
             person_auto_threshold = auto_thresholds.get(matched_person, auto_threshold)
@@ -613,6 +619,8 @@ def _prepare_detections(
                 and score >= person_auto_threshold
             )
             status = "auto" if (calibrated_auto or configured_auto) else "review"
+            if media.kind == "video":
+                spotted_video_people.add(matched_person)
             detection_id = uuid.uuid4().hex
             clamped_x = max(0.0, min(1.0, x / rgb.width))
             clamped_y = max(0.0, min(1.0, y / rgb.height))
@@ -647,6 +655,8 @@ def _prepare_detections(
                     associated_data=f"detection:{detection_id}".encode(),
                 ),
             })
+        if media.kind == "video" and target_video_people and target_video_people.issubset(spotted_video_people):
+            break
     after = _verify_media_identity(media)
     if (after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns
             or after.st_ino != before.st_ino or after.st_dev != before.st_dev):

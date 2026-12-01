@@ -141,12 +141,18 @@ export function ResultsGrid({ results, selectedId, onSelect, onNavigate, query, 
   );
 }
 
+function thumbnailPreviewUrl(url: string): string {
+  if (!url.includes("/preview") && !url.includes("/frame")) return url;
+  if (/[?&]pixels=/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}pixels=320`;
+}
+
 function ResultThumbnail({ result }: { result: ArchiveResult }) {
   const [failed, setFailed] = useState(false);
   const Icon = kindIcon[result.kind];
   if (result.preview_url && !failed) {
     return <Image
-      src={result.preview_url}
+      src={thumbnailPreviewUrl(result.preview_url)}
       alt=""
       fill
       sizes="(max-width: 640px) 90vw, (max-width: 1280px) 35vw, 260px"

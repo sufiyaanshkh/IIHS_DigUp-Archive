@@ -17,6 +17,7 @@ class SearchRequest(BaseModel):
     kinds: list[DigUpKind] | None = None
     limit: int = Field(default=20, ge=1, le=100)
     prefix_last: StrictBool = Field(default=False, description="Match the last query word as a prefix.")
+    natural_people: StrictBool = Field(default=False, description="Extract enrolled employee names from natural-language query for Hybrid + People search.")
     people: list[str] = Field(default_factory=list, max_length=10)
     people_mode: Literal["all", "any"] = "all"
     exclude_people: list[str] = Field(default_factory=list, max_length=10)

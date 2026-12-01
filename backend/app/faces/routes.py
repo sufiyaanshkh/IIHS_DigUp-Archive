@@ -387,6 +387,14 @@ def create_router(service: FaceService) -> APIRouter:
         except EnrollmentUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    @router.get("/enrollment/active", dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))])
+    def read_active_enrollment(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")),
+    ) -> dict:
+        record_read(request, actor, "enrollment.active.viewed")
+        return {"job": service.latest_enrollment_job(actor.user_id)}
+
     @router.get("/jobs/{job_id}", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_job(
         job_id: str,
@@ -415,13 +423,23 @@ def create_router(service: FaceService) -> APIRouter:
                 values["consent_at"] = values["consent_at"].isoformat()
             edits.append(values)
         try:
-            return await asyncio.to_thread(
+            applied = await asyncio.to_thread(
                 service.apply_enrollment,
                 job_id=body.job_id,
                 actor_user_id=actor.user_id,
                 request_id=getattr(request.state, "request_id", None),
                 edits=edits,
             )
+            try:
+                service._clear_pending_enrollment()
+            except (OSError, sqlite3.Error):
+                pass
+            # Automatically start media recognition after enrollment completes (Option A).
+            try:
+                await service.start_scan(rescan_all=False)
+            except (ScanConflict, EnrollmentUnavailable, KeyError, OSError, sqlite3.Error):
+                pass
+            return applied
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except EnrollmentConflict as exc:

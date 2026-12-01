@@ -1,0 +1,47 @@
+# Import a migration bundle created on macOS (scripts/export-migration.sh) into this Windows repo.
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$BundlePath
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+
+if (-not (Test-Path $BundlePath)) {
+    Write-Error "Migration bundle not found: $BundlePath"
+    exit 1
+}
+
+Write-Host "[1/3] Extracting auth.sqlite, faces.sqlite, key, and models into var\ ..."
+tar -xzf $BundlePath -C $Root
+
+$KeyFile = Join-Path $Root "var\.local_faces_key"
+$EnvFile = Join-Path $Root ".env"
+
+if (-not (Test-Path $EnvFile)) {
+    & (Join-Path $PSScriptRoot "init-env.ps1")
+}
+
+if (Test-Path $KeyFile) {
+    Write-Host "[2/3] Wiring migrated IIHS_FACES_KEY into .env (without printing secret)..."
+    $KeyValue = (Get-Content -Raw $KeyFile).Trim()
+    $Lines = Get-Content $EnvFile
+    $Updated = $false
+    $Out = foreach ($Line in $Lines) {
+        if ($Line -match "^IIHS_FACES_KEY=") {
+            $Updated = $true
+            "IIHS_FACES_KEY=$KeyValue"
+        } else {
+            $Line
+        }
+    }
+    if (-not $Updated) {
+        $Out += "IIHS_FACES_KEY=$KeyValue"
+    }
+    Set-Content -Path $EnvFile -Value $Out -Encoding UTF8
+}
+
+Write-Host "[3/3] Migration import complete!"
+Write-Host "Next steps:"
+Write-Host "  1. Set IIHS_PUBLIC_ORIGIN and IIHS_ALLOWED_ORIGINS in .env to your Tailscale Funnel HTTPS URL."
+Write-Host "  2. Run Start-DigUp.bat, sign in with your migrated Super Admin account, and add your Windows media folders in Settings -> Folders."

@@ -18,6 +18,7 @@ class Settings:
     demo_registration_allowed: bool = False
     environment: str = "development"
     trusted_proxies: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -33,6 +34,11 @@ class Settings:
             for item in os.getenv("IIHS_TRUSTED_PROXIES", "").split(",")
             if item.strip()
         )
+        allowed_origins = tuple(
+            item.strip().rstrip("/")
+            for item in os.getenv("IIHS_ALLOWED_ORIGINS", "").split(",")
+            if item.strip()
+        )
         return cls(
             tenant_id=os.getenv("IIHS_ENTRA_TENANT_ID"),
             client_id=os.getenv("IIHS_ENTRA_CLIENT_ID"),
@@ -44,9 +50,24 @@ class Settings:
             demo_registration_allowed=os.getenv("IIHS_DEMO_REGISTRATION_ALLOWED") == "1",
             environment=os.getenv("IIHS_ENV", "development").strip().lower(),
             trusted_proxies=trusted_proxies,
+            allowed_origins=allowed_origins,
         )
 
     def validate(self) -> None:
+        for raw_origin in self.allowed_origins:
+            if "*" in raw_origin:
+                raise ValueError("Wildcards are not allowed in IIHS_ALLOWED_ORIGINS")
+            parsed = urlsplit(raw_origin)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+                or parsed.path not in ("", "/")
+                or parsed.username
+                or parsed.password
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(f"Invalid origin in IIHS_ALLOWED_ORIGINS: {raw_origin!r}")
         if self.environment != "production":
             return
         if not self.public_origin:

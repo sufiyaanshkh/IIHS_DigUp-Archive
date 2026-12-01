@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import sqlite3
 from dataclasses import dataclass, field
 
@@ -8,6 +9,14 @@ from fastapi import Depends, HTTPException, Request
 
 from app.auth.database import get_db
 from app.auth.sessions import SESSION_COOKIE, csrf_token, load_session
+
+logger = logging.getLogger(__name__)
+
+
+class RequestSecurityError(HTTPException):
+    def __init__(self, status_code: int, detail: str, code: str) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -60,13 +69,36 @@ def require_roles(*roles: str):
     return check
 
 
+def allowed_request_origins(request: Request) -> set[str]:
+    settings = request.app.state.settings
+    origins: set[str] = set()
+    if settings.public_origin:
+        origins.add(settings.public_origin.rstrip("/"))
+    for item in getattr(settings, "allowed_origins", ()):
+        cleaned = item.rstrip("/")
+        if cleaned:
+            origins.add(cleaned)
+    if not origins:
+        origins.add(str(request.base_url).rstrip("/"))
+    return origins
+
+
 def require_csrf(
     request: Request,
     session: AuthenticatedSession = Depends(active_session),
 ) -> None:
-    settings = request.app.state.settings
-    expected_origin = settings.public_origin.rstrip("/") if settings.public_origin else str(request.base_url).rstrip("/")
+    expected_origins = allowed_request_origins(request)
     origin = request.headers.get("origin", "").rstrip("/")
+    request_id = getattr(request.state, "request_id", None)
+    if not origin or origin not in expected_origins:
+        logger.warning(
+            "Origin check failed (request_id=%s, origin=%s, expected=%s)",
+            request_id,
+            origin or "<missing>",
+            sorted(expected_origins),
+        )
+        raise RequestSecurityError(403, "Invalid request origin", "ORIGIN_MISMATCH")
     supplied = request.headers.get("x-csrf-token", "")
-    if not origin or origin != expected_origin or not supplied or not hmac.compare_digest(supplied, session.csrf):
-        raise HTTPException(status_code=403, detail="Invalid request origin or CSRF token")
+    if not supplied or not hmac.compare_digest(supplied, session.csrf):
+        logger.warning("CSRF token check failed (request_id=%s)", request_id)
+        raise RequestSecurityError(403, "Invalid CSRF token", "CSRF_INVALID")

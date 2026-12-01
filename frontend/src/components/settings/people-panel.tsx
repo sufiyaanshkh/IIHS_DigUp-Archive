@@ -98,6 +98,8 @@ export function PeoplePanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [bulkConsentState, setBulkConsentState] = useState<FaceConsentState>("consented");
   const [bulkConsentDate, setBulkConsentDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [autoEnrollDirect, setAutoEnrollDirect] = useState(true);
+  const [autoAppliedJobId, setAutoAppliedJobId] = useState<string | null>(null);
   const [bulkNoticeVersion, setBulkNoticeVersion] = useState("v1");
   const [bulkBasisNote, setBulkBasisNote] = useState("");
 
@@ -126,8 +128,9 @@ export function PeoplePanel({
         if (!active) return;
         setAuditEvents(auditResult.events);
         if (!status.enabled) return;
-        const [nextPeople, configuredNotice, nextScanStatus, nextRetention] = await Promise.all([
+        const [nextPeople, configuredNotice, nextScanStatus, nextRetention, activeJob] = await Promise.all([
           facesApi.people(), facesApi.notice(), facesApi.scanStatus(), facesApi.retention(),
+          facesApi.activeEnrollment().catch(() => null),
         ]);
         if (!active) return;
         setPeople(nextPeople);
@@ -137,6 +140,7 @@ export function PeoplePanel({
         setRetention(nextRetention);
         setRetentionFormerDays(nextRetention.former_employee_days?.toString() ?? "");
         setRetentionReviewDays(nextRetention.review_detection_days?.toString() ?? "");
+        if (activeJob) setJob((current) => current ?? activeJob);
       })
       .catch((reason: unknown) => {
         if (active) setError(reason instanceof Error ? reason.message : "People could not be loaded.");
@@ -186,8 +190,47 @@ export function PeoplePanel({
         if (active) {
           setJob(updated);
           if (updated.state === "ready") {
-            setDrafts((current) => Object.keys(current).length ? current :
-              Object.fromEntries(updated.people.map((person) => [person.folder, initialDraft(person)])));
+            const nextDrafts = Object.fromEntries(
+              updated.people.map((person) => [person.folder, initialDraft(person)]),
+            );
+            setDrafts((current) => Object.keys(current).length ? current : nextDrafts);
+            if (autoEnrollDirect && autoAppliedJobId !== updated.id) {
+              const directEdits = updated.people
+                .filter((person) => !person.skipped && person.usable_photos > 0)
+                .map((person) => ({
+                  folder: person.folder,
+                  skip: false,
+                  status: "active" as FacePersonStatus,
+                  employee_id: person.employee_id,
+                  email: person.email,
+                  consent_state: "lawful_basis" as FaceConsentState,
+                  consent_at: new Date().toISOString(),
+                  notice_version: "internal-directory",
+                  consent_basis_note: "IIHS employee directory",
+                  exclude_photos: [],
+                }));
+              if (directEdits.length > 0) {
+                setAutoAppliedJobId(updated.id);
+                setBusy(true);
+                facesApi.apply(updated.id, directEdits)
+                  .then((applyResult) => {
+                    if (!active) return;
+                    setJob((prev) => prev ? { ...prev, state: "applied", apply_result: applyResult } : prev);
+                    setNotice("Employees enrolled automatically and media face recognition started.");
+                    return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
+                      if (!active) return;
+                      setPeople(list);
+                      setScanStatus(scan);
+                    });
+                  })
+                  .catch((reason: unknown) => {
+                    if (active) setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
+                  })
+                  .finally(() => {
+                    if (active) setBusy(false);
+                  });
+              }
+            }
           }
           if (updated.state === "failed" && updated.error) setError(updated.error);
         }
@@ -198,7 +241,7 @@ export function PeoplePanel({
     const timer = window.setInterval(() => { void poll(); }, 500);
     void poll();
     return () => { active = false; window.clearInterval(timer); };
-  }, [activeJobId, activeJobState]);
+  }, [activeJobId, activeJobState, autoEnrollDirect, autoAppliedJobId]);
 
   const scanState = scanStatus?.state;
   useEffect(() => {
@@ -494,6 +537,14 @@ export function PeoplePanel({
         <div className="space-y-4 px-4 py-4 sm:px-5">
           <div className="flex flex-wrap items-center gap-3">
             <Button type="button" size="small" disabled={busy || loading} onClick={onBrowseRoot}>Choose enrollment folder</Button>
+            <label className="inline-flex items-center gap-2 text-xs text-ink/75">
+              <input
+                type="checkbox"
+                checked={autoEnrollDirect}
+                onChange={(event) => setAutoEnrollDirect(event.target.checked)}
+              />
+              Auto-enroll &amp; start recognition immediately
+            </label>
             {job && <span className="text-xs text-ink/55">Selected location: {job.relative_path}</span>}
           </div>
 

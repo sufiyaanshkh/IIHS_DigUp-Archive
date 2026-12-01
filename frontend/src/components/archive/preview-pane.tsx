@@ -144,6 +144,18 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
           {faceOverlayLoading ? <p role="status" className="mt-1 text-xs text-ink/60">Loading face locations…</p> : null}
           {faceOverlayError ? <p role="alert" className="mt-1 text-xs text-brick">{faceOverlayError}</p> : null}
           {faceBoxesVisible && !faceOverlayLoading && !faceOverlayError && !facesAtPosition.length ? <p className="mt-1 text-xs text-ink/60">No face locations for this preview moment.</p> : null}
+          {facesAtPosition.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Recognized people">
+              {facesAtPosition.map((face, index) => (
+                <span key={`${face.person_id}-chip-${index}`} className="inline-flex items-center gap-1.5 rounded-full bg-sand-light px-2.5 py-1 text-xs text-ink">
+                  <span className="font-medium">{face.name}</span>
+                  {face.confidence != null ? (
+                    <span className="font-mono text-[11px] text-brick">{Math.round(face.confidence)}%</span>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div> : null}
         {result.kind === "video" && !playingVideo ? <Button type="button" variant="outline" onClick={() => setPlayingVideo(true)}>Play video</Button> : null}
         {result.kind === "audio" ? <audio ref={audioRef} controls preload="metadata" aria-label={`Play ${result.name}`} className="w-full"

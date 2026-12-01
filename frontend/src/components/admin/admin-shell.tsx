@@ -14,6 +14,8 @@ const statuses: AdminUser["status"][] = ["ACTIVE", "SUSPENDED", "DEACTIVATED", "
 export function AdminShell({ isSuperAdmin }: { isSuperAdmin: boolean }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [auditPage, setAuditPage] = useState(1);
+  const AUDIT_PAGE_SIZE = 12;
   const [registration, setRegistration] = useState<RegistrationConfig | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -122,13 +124,33 @@ export function AdminShell({ isSuperAdmin }: { isSuperAdmin: boolean }) {
         </Button>
         <p className="mt-2 text-xs text-ink/60">Currently {registration.effective ? "enabled" : "disabled"}.</p>
       </section> : null}
-      {isSuperAdmin ? <section className="mt-8 border-t border-rule-grey/40 pt-5">
-        <h2 className="text-base font-semibold">Recent audit events</h2>
-        <ul className="mt-3 grid gap-2 text-xs">{events.map((event) => <li key={event.id} className="rounded border border-rule-grey/30 p-2">
-          <span className="font-medium">{event.action}</span> · {event.outcome} · {event.timestamp}
-          <span className="block text-ink/55">Actor: {event.actor_user_id ?? "system"} · Target: {event.target_user_id ?? "none"}</span>
-        </li>)}</ul>
-      </section> : null}
+      {isSuperAdmin ? (() => {
+        const totalAuditPages = Math.max(1, Math.ceil(events.length / AUDIT_PAGE_SIZE));
+        const currentAuditPage = Math.min(auditPage, totalAuditPages);
+        const startIdx = (currentAuditPage - 1) * AUDIT_PAGE_SIZE;
+        const pageEvents = events.slice(startIdx, startIdx + AUDIT_PAGE_SIZE);
+        return <section className="mt-8 border-t border-rule-grey/40 pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">Recent audit events</h2>
+            <span className="text-xs text-ink/60 tabular-nums">
+              {events.length ? `Showing ${startIdx + 1}–${Math.min(startIdx + AUDIT_PAGE_SIZE, events.length)} of ${events.length}` : "No audit events"}
+            </span>
+          </div>
+          <ul className="mt-3 grid gap-2 text-xs">{pageEvents.map((event) => <li key={event.id} className="rounded border border-rule-grey/30 p-2">
+            <span className="font-medium">{event.action}</span> · {event.outcome} · {event.timestamp}
+            <span className="block text-ink/55">Actor: {event.actor_user_id ?? "system"} · Target: {event.target_user_id ?? "none"}</span>
+          </li>)}</ul>
+          {totalAuditPages > 1 ? <div className="mt-4 flex items-center justify-between gap-2 text-xs">
+            <Button type="button" variant="outline" size="small" disabled={currentAuditPage <= 1} onClick={() => setAuditPage((p) => Math.max(1, p - 1))}>
+              Previous
+            </Button>
+            <span className="text-ink/65 tabular-nums">Page {currentAuditPage} of {totalAuditPages}</span>
+            <Button type="button" variant="outline" size="small" disabled={currentAuditPage >= totalAuditPages} onClick={() => setAuditPage((p) => Math.min(totalAuditPages, p + 1))}>
+              Next
+            </Button>
+          </div> : null}
+        </section>;
+      })() : null}
     </section>
   </main>;
 }

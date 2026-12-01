@@ -22,7 +22,7 @@ export function ResultFilters({ active, counts, limit, onChange }: Props) {
             variant={selected ? "default" : "ghost"}
             size="small"
             aria-pressed={selected}
-            onClick={() => onChange(id)}
+            onClick={() => onChange(selected && id !== "all" ? "all" : id)}
             className={`min-h-10 shrink-0 gap-1.5 rounded-full px-3 text-sm ${selected ? "" : "text-ink/75"}`}
           >
             <span>{label}</span>

@@ -53,6 +53,9 @@ def read_folders(request: Request):
     return _settings(request).folders()
 
 
+from app.indexing.watcher import maybe_start_auto_indexing
+
+
 @router.post("/folders/roots")
 async def add_folder_root(body: DirectorySelection, request: Request,
                           _csrf: None = Depends(require_csrf)):
@@ -64,6 +67,7 @@ async def add_folder_root(body: DirectorySelection, request: Request,
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await _apply(request)
+    await maybe_start_auto_indexing(getattr(request.app.state, "digup", None))
     return result
 
 
@@ -91,6 +95,7 @@ async def add_native_folder_roots(request: Request, _csrf: None = Depends(requir
     except DirectoryUnavailable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await _apply(request)
+    await maybe_start_auto_indexing(getattr(request.app.state, "digup", None))
     return {"cancelled": False, "folders": result}
 
 

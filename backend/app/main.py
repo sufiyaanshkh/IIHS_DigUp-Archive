@@ -17,12 +17,15 @@ from app.api.routes.auth import register_oauth, router as auth_router
 from app.api.routes.local_auth import router as local_auth_router
 from app.api.routes.admin import router as admin_router
 from app.api.routes.archive import router as archive_router
+from app.auth.authorization import RequestSecurityError
 from app.auth.database import database_path, migrate
 from app.auth.oidc import OIDCFlowSessionMiddleware
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.engine.supervisor import DigUpAdapter
 from app.faces.config import enabled_from_env
+from app.indexing.owner import guarded_indexing_enabled
+from app.indexing.watcher import FolderWatcher, auto_index_poll_seconds, maybe_start_auto_indexing
 from app.settings.routes import router as settings_router
 from app.settings.service import SettingsService
 
@@ -81,10 +84,24 @@ def create_app(
             adapter=face_adapter,
             index_job=archive_engine.index_job,
         )
+        # Automatically trigger incremental face recognition after guarded indexing finishes.
+        original_after_sync = archive_engine.index_job.after_sync
+
+        async def _after_sync_with_faces() -> None:
+            if original_after_sync is not None:
+                await original_after_sync()
+            try:
+                if face_service is not None and face_service.is_enabled():
+                    await face_service.start_scan(rescan_all=False)
+            except Exception:
+                logging.getLogger(__name__).debug("Post-index auto face scan skipped", exc_info=True)
+
+        archive_engine.index_job.after_sync = _after_sync_with_faces
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         purge_task: asyncio.Task[None] | None = None
+        watcher_task: asyncio.Task[None] | None = None
 
         async def _purge_handles_loop() -> None:
             while True:
@@ -96,20 +113,39 @@ def create_app(
                 except Exception:
                     logging.getLogger(__name__).exception("Periodic media handle purge failed")
 
+        async def _folder_watcher_loop(interval: int) -> None:
+            watcher = FolderWatcher(
+                lambda: archive_settings.engine_settings(),
+                lambda: maybe_start_auto_indexing(archive_engine),
+            )
+            while True:
+                try:
+                    await watcher.poll_once()
+                    await asyncio.sleep(interval)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    logging.getLogger(__name__).exception("Folder watcher poll failed")
+                    await asyncio.sleep(interval)
+
         try:
             migrate(db_path)
             if hasattr(archive_engine, "purge_expired_handles"):
                 await asyncio.to_thread(archive_engine.purge_expired_handles)
                 purge_task = asyncio.create_task(_purge_handles_loop())
+            poll_seconds = auto_index_poll_seconds()
+            if guarded_indexing_enabled() and poll_seconds > 0:
+                watcher_task = asyncio.create_task(_folder_watcher_loop(poll_seconds))
             if face_service is not None:
                 face_service.initialize()
                 face_service.start_resume_in_background()
                 face_service.start_retention_purge_in_background()
             yield
         finally:
-            if purge_task is not None and not purge_task.done():
-                purge_task.cancel()
-                await asyncio.gather(purge_task, return_exceptions=True)
+            for bg_task in (purge_task, watcher_task):
+                if bg_task is not None and not bg_task.done():
+                    bg_task.cancel()
+                    await asyncio.gather(bg_task, return_exceptions=True)
             if face_service is not None:
                 await face_service.close()
             await archive_engine.close()
@@ -130,6 +166,14 @@ def create_app(
     application.include_router(settings_router)
     if face_service is not None:
         application.include_router(create_faces_router(face_service))
+
+    @application.get("/healthz")
+    async def healthz() -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    @application.exception_handler(RequestSecurityError)
+    async def request_security_error(_request: Request, exc: RequestSecurityError):
+        return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=exc.status_code)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):

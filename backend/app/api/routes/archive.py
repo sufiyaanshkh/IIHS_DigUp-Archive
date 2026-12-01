@@ -131,6 +131,26 @@ async def search(body: SearchRequest, request: Request,
         raise HTTPException(status_code=403, detail="You are not allowed to search code")
     if body.scope == "code" and body.kinds:
         raise HTTPException(status_code=422, detail="File kind filters are not supported for code search")
+    if body.natural_people:
+        if body.scope != "archive":
+            raise HTTPException(status_code=422, detail="Hybrid + People search is only available for archive search")
+        if session.role not in ("SUPER_ADMIN", "ADMIN", "REVIEWER"):
+            raise HTTPException(status_code=403, detail="You are not allowed to search by person")
+        face_service = getattr(request.app.state, "faces", None)
+        if face_service is not None and face_service.is_enabled():
+            from app.faces.query_parser import parse_hybrid_people_query
+
+            parsed = parse_hybrid_people_query(body.query, face_service.list_search_people())
+            merged_people = list(dict.fromkeys([
+                *body.people,
+                *(pid for pid in parsed.people_ids if pid not in body.exclude_people),
+            ]))[:10]
+            if merged_people or body.exclude_people:
+                resolved_body = body.model_copy(
+                    update={"mode": "hybrid", "query": parsed.scene_query, "people": merged_people, "natural_people": False}
+                )
+                return await _person_search(resolved_body, request, session)
+        body = body.model_copy(update={"mode": "hybrid", "natural_people": False})
     if body.people or body.exclude_people:
         if body.scope != "archive":
             raise HTTPException(status_code=422, detail="Person filters are only available for archive search")
@@ -757,6 +777,7 @@ def media_faces(
                 relative_path=relative_path,
                 size=metadata.st_size,
                 mtime_ns=metadata.st_mtime_ns,
+                include_confidence=session.role in ("SUPER_ADMIN", "ADMIN"),
             )
         }
     except MediaNotFound as exc:
@@ -906,6 +927,27 @@ def media_checksum(handle: str, request: Request, response: Response,
         _checksum_slots.release()
 
 
+from app.engine.preview_cache import ALLOWED_PREVIEW_PIXELS, PreviewCache
+
+
+def _preview_cache() -> PreviewCache:
+    return PreviewCache()
+
+
+def _validate_preview_pixels(pixels: int) -> None:
+    if pixels not in ALLOWED_PREVIEW_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported preview size; allowed sizes are 320, 640, 1024, 2048",
+        )
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    return any(part.strip() in (etag, f"W/{etag}", "*") for part in header_value.split(","))
+
+
 @router.get("/media/{handle}/preview")
 async def media_preview(
     handle: str,
@@ -914,10 +956,28 @@ async def media_preview(
     pixels: int = Query(default=1024, ge=64, le=2048),
     session: AuthenticatedSession = Depends(current_session),
 ):
+    _validate_preview_pixels(pixels)
     try:
-        _authorized_media(request, handle, session)
+        reference = _authorized_media(request, handle, session)
+        stat_info = reference.path.stat()
+        cache = _preview_cache()
+        key = cache.cache_key(
+            reference.path,
+            size=stat_info.st_size,
+            mtime_ns=stat_info.st_mtime_ns,
+            loc=loc,
+            pixels=pixels,
+            frame_only=False,
+        )
+        etag = cache.etag_for(key)
+        cached = cache.get(key)
+        if cached is not None and _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=3600"})
+        if cached is not None:
+            return _preview_response(cached, etag=etag)
         preview = await _adapter(request).render(handle, at=loc, pixels=pixels,
                                                  session_id=session.session_id)
+        stored = cache.put(key, preview)
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
@@ -930,7 +990,9 @@ async def media_preview(
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except DigUpUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return _preview_response(preview)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    return _preview_response(stored, etag=etag)
 
 
 @router.get("/media/{handle}/frame")
@@ -941,10 +1003,28 @@ async def video_frame(
     pixels: int = Query(default=1024, ge=64, le=2048),
     session: AuthenticatedSession = Depends(current_session),
 ):
+    _validate_preview_pixels(pixels)
     try:
-        _authorized_media(request, handle, session)
+        reference = _authorized_media(request, handle, session)
+        stat_info = reference.path.stat()
+        cache = _preview_cache()
+        key = cache.cache_key(
+            reference.path,
+            size=stat_info.st_size,
+            mtime_ns=stat_info.st_mtime_ns,
+            loc=at,
+            pixels=pixels,
+            frame_only=True,
+        )
+        etag = cache.etag_for(key)
+        cached = cache.get(key)
+        if cached is not None and _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=3600"})
+        if cached is not None:
+            return _preview_response(cached, etag=etag)
         preview = await _adapter(request).render(handle, at=at, pixels=pixels, frame_only=True,
                                                  session_id=session.session_id)
+        stored = cache.put(key, preview)
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
@@ -957,7 +1037,9 @@ async def video_frame(
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except DigUpUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return _preview_response(preview)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+    return _preview_response(stored, etag=etag)
 
 
 @router.get("/media/{handle}/download")
@@ -1038,7 +1120,11 @@ def media_open_local(
     return {"opened": True}
 
 
-def _preview_response(path: Path) -> FileResponse:
-    return FileResponse(path, media_type="image/jpeg",
-                        headers={"Cache-Control": "private, no-store",
-                                 "Content-Disposition": 'inline; filename="preview.jpg"'})
+def _preview_response(path: Path, *, etag: str | None = None) -> FileResponse:
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "Content-Disposition": 'inline; filename="preview.jpg"',
+    }
+    if etag:
+        headers["ETag"] = etag
+    return FileResponse(path, media_type="image/jpeg", headers=headers)

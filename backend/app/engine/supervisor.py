@@ -252,10 +252,41 @@ class IndexJob:
         self._state: dict[str, Any] = {"state": "idle", "job_id": None, "events": []}
 
     async def start(self) -> dict[str, Any]:
+        from app.indexing.owner import GuardedIndexOwner, guarded_indexing_enabled
+
         async with self._lock:
             if self._task and not self._task.done():
                 raise DigUpConflict("An indexing job is already running")
-            raise DigUpConflict(self.SYNC_UNAVAILABLE)
+            if not guarded_indexing_enabled():
+                raise DigUpConflict(self.SYNC_UNAVAILABLE)
+            self._stop_requested = False
+            owner = GuardedIndexOwner(self.settings, after_sync=self.after_sync)
+            self._guarded_owner = owner
+            self._state = {
+                "state": "starting",
+                "job_id": uuid.uuid4().hex,
+                "started_at": time.time(),
+                "files": [],
+                "events": [],
+                "failed_files": [],
+                "backfill_requested": True,
+            }
+            self._task = asyncio.create_task(self._run_guarded(owner))
+            return self.snapshot()
+
+    async def _run_guarded(self, owner: Any) -> None:
+        try:
+            result = await owner.run_sync(on_event=self._record)
+            self._state["state"] = result.get("state", "completed")
+            self._state["failed_files"] = result.get("failed_files", [])
+            if result.get("error"):
+                self._state["error"] = result["error"]
+        except Exception as exc:
+            self._state["state"] = "failed"
+            self._state["error"] = str(exc)[:300]
+        finally:
+            self._state["finished_at"] = time.time()
+            self._guarded_owner = None
 
     async def _run(self, settings: EngineSettings) -> None:
         args = [str(settings.executable), "index-service", "--index", str(settings.index_dir),
@@ -362,6 +393,8 @@ class IndexJob:
                 return self.snapshot()
             self._stop_requested = True
             self._state["state"] = "stopping"
+            if getattr(self, "_guarded_owner", None) is not None:
+                await self._guarded_owner.stop()
             if self._process and self._process.stdin:
                 self._process.stdin.write(b"stop\n")
                 await self._process.stdin.drain()
@@ -388,9 +421,17 @@ class IndexJob:
             return await search_process.request("reload")
 
     def snapshot(self) -> dict[str, Any]:
-        return dict(self._state, files=list(self._state.get("files", [])),
-                    events=list(self._state.get("events", [])),
-                    sync_available=False, sync_unavailable_reason=self.SYNC_UNAVAILABLE)
+        from app.indexing.owner import guarded_indexing_enabled
+
+        enabled = guarded_indexing_enabled()
+        return dict(
+            self._state,
+            files=list(self._state.get("files", [])),
+            events=list(self._state.get("events", [])),
+            failed_files=list(self._state.get("failed_files", [])),
+            sync_available=enabled,
+            sync_unavailable_reason="" if enabled else self.SYNC_UNAVAILABLE,
+        )
 
     async def close(self) -> None:
         await self.stop()

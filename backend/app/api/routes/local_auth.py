@@ -7,7 +7,10 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.auth.authorization import AuthenticatedSession, active_session, require_csrf
+from app.auth.authorization import (
+    AuthenticatedSession, RequestSecurityError, active_session,
+    allowed_request_origins, require_csrf,
+)
 from app.auth.database import get_db
 from app.auth.local import (
     clear_auth_failures, create_local_user, hash_password, normalize_email,
@@ -35,10 +38,10 @@ class PasswordBody(BaseModel):
 
 
 def _origin(request: Request) -> None:
-    config = request.app.state.settings
-    expected = config.public_origin.rstrip("/") if config.public_origin else str(request.base_url).rstrip("/")
-    if request.headers.get("origin", "").rstrip("/") != expected:
-        raise HTTPException(status_code=403, detail="Invalid request origin")
+    expected_origins = allowed_request_origins(request)
+    origin = request.headers.get("origin", "").rstrip("/")
+    if not origin or origin not in expected_origins:
+        raise RequestSecurityError(403, "Invalid request origin", "ORIGIN_MISMATCH")
 
 
 def _client_ip(request: Request) -> str:

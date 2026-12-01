@@ -9,6 +9,7 @@ import { useForm, useWatch } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { searchSchema, type SearchValues } from "@/lib/search-schema";
 import type { EnginePrewarm, EngineStatus, IndexingStatus, SearchScope } from "@/lib/archive-types";
+import type { FaceStatus } from "@/lib/faces-api";
 import { useSearchStore } from "@/store/search-store";
 import { SessionActions } from "@/components/auth/session-actions";
 import { PeopleSearchPicker } from "@/components/archive/people-search-picker";
@@ -41,6 +42,10 @@ type Props = {
   onBackfillChange: (enabled: boolean) => void;
   indexingBusy: boolean;
   facesEnabled: boolean;
+  faceStatus?: FaceStatus;
+  faceScanBusy?: boolean;
+  onStartFaceScan?: () => void;
+  onStopFaceScan?: () => void;
   facePeople: Array<{ id: string; display_name: string }>;
   selectedPeople: string[];
   excludedPeople: string[];
@@ -48,11 +53,13 @@ type Props = {
   onExcludedPeopleChange: (people: string[]) => void;
 };
 
-export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy, facesEnabled, facePeople, selectedPeople, excludedPeople, onPeopleChange, onExcludedPeopleChange }: Props) {
+export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy, facesEnabled, faceStatus, faceScanBusy, onStartFaceScan, onStopFaceScan, facePeople, selectedPeople, excludedPeople, onPeopleChange, onExcludedPeopleChange }: Props) {
   const query = useSearchStore((state) => state.query);
   const mode = useSearchStore((state) => state.mode);
+  const naturalPeople = useSearchStore((state) => state.naturalPeople);
   const setQuery = useSearchStore((state) => state.setQuery);
   const setMode = useSearchStore((state) => state.setMode);
+  const setNaturalPeople = useSearchStore((state) => state.setNaturalPeople);
   const composing = useRef(false);
   const [peoplePickerOpen, setPeoplePickerOpen] = useState(false);
   const [peoplePickerFilter, setPeoplePickerFilter] = useState("");
@@ -123,7 +130,7 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
             aria-label="Search the archive"
             aria-invalid={Boolean(errors.query)}
             aria-describedby={errors.query ? "search-error" : undefined}
-            placeholder="Describe it: ‘a dog on the beach’, ‘the clause about pets’…"
+            placeholder={facesEnabled ? "Search photos, videos, documents, or type @name…" : "Search photos, videos, or documents…"}
             onChange={(event) => {
               void field.onChange(event);
               if (!composing.current && !("isComposing" in event.nativeEvent && event.nativeEvent.isComposing === true)) {
@@ -180,12 +187,22 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
           <span className="h-5 border-l border-rule-grey/45" aria-hidden="true" />
           <select
             aria-label="Search mode"
-            value={mode}
-            onChange={(event) => setMode(event.target.value as "keyword" | "hybrid")}
+            value={facesEnabled && naturalPeople && mode === "hybrid" ? "hybrid_people" : mode}
+            onChange={(event) => {
+              const next = event.target.value;
+              if (next === "hybrid_people") {
+                setMode("hybrid");
+                setNaturalPeople?.(true);
+              } else {
+                setMode(next as "keyword" | "hybrid");
+                setNaturalPeople?.(false);
+              }
+            }}
             className="shrink-0 bg-transparent text-sm text-ink/80 focus-visible:outline-2 focus-visible:outline-brick"
           >
             <option value="hybrid">Hybrid</option>
             <option value="keyword">Keyword</option>
+            {facesEnabled ? <option value="hybrid_people">Hybrid + People</option> : null}
           </select>
         </label>
         <PeopleSearchPicker enabled={facesEnabled} people={facePeople} query={query}
@@ -265,6 +282,40 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
               {indexing?.files?.length ? <ul aria-label="Recent indexing events" className="mt-3 max-h-36 space-y-1 overflow-auto border-t border-rule-grey/35 pt-2 text-[11px] text-ink/65">{indexing.files.slice(-6).reverse().map((file, index) => <li key={`${file.name}-${index}`} className="flex justify-between gap-2"><span className="truncate">{file.name}</span><span className="shrink-0">{file.state ?? file.kind ?? "processed"}</span></li>)}</ul> : null}
               <p className="mt-3 text-xs leading-5 text-ink/70">{indexing?.sync_unavailable_reason ?? "Indexing availability could not be verified. Browser file uploads are not available."}</p>
             </div>
+            {facesEnabled && faceStatus ? <div className="mt-4 border-t border-rule-grey/35 pt-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-ink">People recognition</h3>
+                  <p className="mt-1 text-xs text-ink/70">
+                    {faceStatus.counts.people} enrolled · {faceStatus.counts.detections} matches · {faceStatus.counts.pending_review} to review
+                  </p>
+                  {faceStatus.enrollment && ["queued", "running"].includes(faceStatus.enrollment.state) ? (
+                    <p className="mt-1 text-xs text-brick">
+                      Enrolling: {faceStatus.enrollment.done}/{faceStatus.enrollment.total || "?"}
+                    </p>
+                  ) : null}
+                  <p className="mt-1 text-xs capitalize text-ink/60">
+                    Scan: {faceStatus.scan.state}{faceStatus.scan.total ? ` (${faceStatus.scan.done}/${faceStatus.scan.total})` : ""}
+                  </p>
+                  {faceStatus.scan.message ? (
+                    <p role="alert" className="mt-1 text-xs text-brick">{faceStatus.scan.message}</p>
+                  ) : null}
+                </div>
+                {["queued", "scanning", "paused"].includes(faceStatus.scan.state) ? (
+                  <Button type="button" variant="outline" size="small" disabled={faceScanBusy} onClick={onStopFaceScan}>Stop scan</Button>
+                ) : (
+                  <Button type="button" size="small" disabled={faceScanBusy || faceStatus.counts.people === 0} onClick={onStartFaceScan}>Scan media</Button>
+                )}
+              </div>
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                <Link href="/settings" className="inline-flex h-8 items-center rounded-md border border-rule-grey/50 px-2.5 text-xs font-medium text-ink hover:bg-sand-light">
+                  Manage people
+                </Link>
+                <Link href="/people/review" className="inline-flex h-8 items-center rounded-md border border-rule-grey/50 px-2.5 text-xs font-medium text-ink hover:bg-sand-light">
+                  Review queue{faceStatus.counts.pending_review > 0 ? ` (${faceStatus.counts.pending_review})` : ""}
+                </Link>
+              </div>
+            </div> : null}
           </section>
         </details> : null}
         {canManageArchive ? <Link href="/settings" aria-label="Settings" className="grid size-10 shrink-0 place-items-center rounded-md text-ink/65 hover:bg-sand-deep/50 hover:text-brick focus-visible:outline-2 focus-visible:outline-brick">

@@ -2,14 +2,42 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, ChevronRight, HardDrive, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, AudioLines, ChevronRight, Code2, FileText, Folder, HardDrive, Image as ImageIcon, RefreshCw, Video, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { settingsApi } from "@/lib/settings-api";
 import { SessionActions } from "@/components/auth/session-actions";
 import { authApi } from "@/lib/auth-api";
 import { facesApi } from "@/lib/faces-api";
 import { PeoplePanel } from "@/components/settings/people-panel";
+import type { IndexingStatus } from "@/lib/archive-types";
 import type { BrowseResult, CodeSettings, ConfiguredFolder, FolderSettings, SettingsData, StorageInfo, StorageVolume } from "@/lib/settings-types";
+
+type IndexingRootSummary = NonNullable<IndexingStatus["roots"]>[number];
+type FolderKind = "image" | "screenshot" | "document" | "audio" | "video" | "code";
+const FOLDER_KIND_ORDER: FolderKind[] = ["image", "screenshot", "document", "audio", "video", "code"];
+
+function summarizeFolder(folder: { available: boolean }, summary?: IndexingRootSummary) {
+  const notConnected = !folder.available || summary?.missing === true;
+  if (!summary) {
+    return { notConnected, headline: notConnected ? "Kept for when it's back" : "Not indexed yet", detail: null as string | null, kindCounts: [] as Array<{ kind: FolderKind; count: number }> };
+  }
+  const total = Math.max(summary.files, summary.indexed + summary.pending + summary.failed);
+  const parts: string[] = [];
+  if (summary.failed > 0) parts.push(`${summary.failed.toLocaleString("en-US")} couldn't be read`);
+  if (summary.pending > 0) parts.push(`${summary.pending.toLocaleString("en-US")} waiting`);
+  if (summary.unfinished > 0) parts.push(`${summary.unfinished.toLocaleString("en-US")} finishing`);
+  if (summary.skipped > 0) parts.push(`${summary.skipped.toLocaleString("en-US")} not read`);
+  const rawKinds = summary.kinds ?? {};
+  const kindCounts = FOLDER_KIND_ORDER
+    .map((kind) => ({ kind, count: Number(rawKinds[kind] ?? 0) }))
+    .filter((entry) => entry.count > 0);
+  return {
+    notConnected,
+    headline: notConnected ? "Kept for when it's back" : `${summary.indexed.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} indexed`,
+    detail: parts.length ? parts.join(" · ") : null,
+    kindCounts,
+  };
+}
 
 type Tab = "general" | "folders" | "people" | "code" | "storage";
 const tabs: Array<{ id: Exclude<Tab, "people">; label: string }> = [
@@ -34,6 +62,7 @@ export function SettingsShell() {
   const [data, setData] = useState<SettingsData | null>(null);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [volumes, setVolumes] = useState<StorageVolume[]>([]);
+  const [indexing, setIndexing] = useState<IndexingStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -55,10 +84,11 @@ export function SettingsShell() {
     try {
       const settings = await loadSettings();
       setData(settings);
-      const [locations, storageInfo, codeInfo] = await Promise.allSettled([
+      const [locations, storageInfo, codeInfo, indexInfo] = await Promise.allSettled([
         settingsApi.volumes(),
         settingsApi.storage(),
         settingsApi.code(),
+        settingsApi.indexingStatus ? settingsApi.indexingStatus() : Promise.resolve(null),
       ]);
       if (locations.status === "fulfilled") setVolumes(locations.value.volumes);
       if (storageInfo.status === "fulfilled") setStorage(storageInfo.value);
@@ -66,6 +96,7 @@ export function SettingsShell() {
       if (codeInfo.status === "fulfilled") {
         setData((current) => current ? { ...current, code: codeInfo.value } : current);
       }
+      if (indexInfo.status === "fulfilled") setIndexing(indexInfo.value);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Settings could not be loaded.");
     } finally {
@@ -80,13 +111,15 @@ export function SettingsShell() {
         const settings = await loadSettings();
         if (active) setData(settings);
         if (active) setLoading(false);
-        const [locations, storageInfo, codeInfo] = await Promise.allSettled([
+        const [locations, storageInfo, codeInfo, indexInfo] = await Promise.allSettled([
           settingsApi.volumes(),
           settingsApi.storage(),
           settingsApi.code(),
+          settingsApi.indexingStatus ? settingsApi.indexingStatus() : Promise.resolve(null),
         ]);
         if (active && locations.status === "fulfilled") setVolumes(locations.value.volumes);
         if (active) setStorage(storageInfo.status === "fulfilled" ? storageInfo.value : null);
+        if (active && indexInfo.status === "fulfilled") setIndexing(indexInfo.value);
         if (active && codeInfo.status === "fulfilled") {
           setData((current) => current ? { ...current, code: codeInfo.value } : current);
         }
@@ -195,9 +228,9 @@ export function SettingsShell() {
         {(error || notice) && <div role={error ? "alert" : "status"} className={`mx-5 mt-4 rounded-md border px-3 py-2 text-xs sm:mx-8 ${error ? "border-brick/25 bg-[#fff6f3] text-brick" : "border-emerald-700/20 bg-emerald-50 text-emerald-900"}`}>{error ?? notice}</div>}
         {loading ? <div className="p-8 text-sm text-ink/55">Loading settings…</div> : !data ? <div className="p-8 text-sm text-ink/55">Settings are unavailable.</div> : (
           <div role="tabpanel" className="w-full max-w-5xl flex-1 overflow-y-auto px-5 py-6 sm:px-8 sm:py-8">
-            {tab === "general" && <GeneralPanel settings={data.general} />}
+            {tab === "general" && <GeneralPanel settings={data.general} indexing={indexing} />}
             {tab === "folders" && <FoldersPanel
-              settings={data.folders} volumes={volumes} busy={busy} onChange={change} onBrowseRoot={() => void selectNativeRoots()}
+              settings={data.folders} volumes={volumes} indexing={indexing} busy={busy} onChange={change} onBrowseRoot={() => void selectNativeRoots()}
               onBrowseExclusion={(rootId) => setPicker({ section: "folders", action: "exclude", rootId })}
             />}
             {tab === "people" && peopleEnabled && <PeoplePanel
@@ -233,57 +266,103 @@ function Panel({ title, detail, children }: { title: string; detail?: string; ch
   </section>;
 }
 
-function GeneralPanel({ settings }: { settings: SettingsData["general"] }) {
+function GeneralPanel({ settings, indexing }: { settings: SettingsData["general"]; indexing: IndexingStatus | null }) {
+  const active = indexing?.sync_available === true;
   return <>
-    <Panel title="Indexing" detail="Web indexing is disabled because incomplete folder enumeration can remove indexed records.">
+    <Panel
+      title="Indexing"
+      detail={active
+        ? "Guarded automatic indexing is enabled. Adding a folder or inserting new files triggers indexing with pre-index SQLite snapshots and a >5% deletion safety guard."
+        : "Web indexing is disabled because incomplete folder enumeration can remove indexed records."}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <p className="text-sm font-medium text-ink">Current behavior</p>
-          <p className="mt-1 text-xs text-ink/55">No indexing or background watcher is started by the web adapter.</p>
+          <p className="mt-1 text-xs text-ink/55">
+            {active
+              ? "Automatic folder watcher and guarded indexing are active."
+              : "No indexing or background watcher is started by the web adapter."}
+          </p>
         </div>
-        <span className="rounded-full bg-sand-light px-3 py-1 text-[11px] font-medium text-ink/70">{settings.indexing_behavior}</span>
+        <span className={`rounded-full px-3 py-1 text-[11px] font-medium ${active ? "bg-emerald-50 text-emerald-900" : "bg-sand-light text-ink/70"}`}>
+          {active ? "active" : settings.indexing_behavior}
+        </span>
       </div>
-    </Panel>
-    <Panel title="DigUp desktop settings" detail="These controls depend on macOS app lifecycle or hardware APIs and do not affect this browser service.">
-      <ul className="divide-y divide-rule-grey/25">
-        {settings.desktop_only.map((item) => <li key={item.name} className="flex flex-wrap justify-between gap-2 py-3 first:pt-0 last:pb-0">
-          <span className="text-sm text-ink">{item.name}</span>
-          <span className="text-xs text-ink/50">{item.desktop_default} · Desktop only</span>
-        </li>)}
-      </ul>
     </Panel>
   </>;
 }
 
-function LocationList({ title, empty, items, onRemove, disabled, confirmRootRemoval = false }: {
-  title: string; empty: string; items: ConfiguredFolder[]; onRemove: (id: string) => void; disabled: boolean;
+const folderKindIcon: Record<FolderKind, typeof ImageIcon> = {
+  image: ImageIcon,
+  screenshot: ImageIcon,
+  document: FileText,
+  audio: AudioLines,
+  video: Video,
+  code: Code2,
+};
+
+function LocationList({ title, empty, items, summaries, onRemove, disabled, confirmRootRemoval = false }: {
+  title: string; empty: string; items: ConfiguredFolder[]; summaries?: IndexingRootSummary[];
+  onRemove: (id: string) => void; disabled: boolean;
   confirmRootRemoval?: boolean;
 }) {
   return <div>
     <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-ink/55">{title}</h3>
     {items.length === 0 ? <p className="rounded-md bg-sand-light px-3 py-3 text-xs text-ink/55">{empty}</p> :
       <ul className="divide-y divide-rule-grey/25 rounded-md border border-rule-grey/30">
-        {items.map((item) => <li key={item.id} className="flex items-center justify-between gap-3 px-3 py-3">
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-ink">{item.name}</p>
-            <p title={`${item.location}${item.relative_path !== "." ? ` / ${item.relative_path}` : ""}`} className="truncate text-sm text-ink/70">{item.location}{item.relative_path !== "." ? ` / ${item.relative_path}` : ""}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-3">
-            <span className={`text-xs font-medium ${item.available ? "text-emerald-800" : "text-brick"}`}>{item.available ? "Available" : "Disconnected"}</span>
-            <button type="button" disabled={disabled} onClick={() => {
-              if (confirmRootRemoval && !window.confirm(`Remove "${item.name}" from the configured roots? Search visibility changes immediately. Exclusions without a remaining root are also removed, and an external indexing run may remove index records. Source files are not deleted.`)) return;
-              onRemove(item.id);
-            }} aria-label={`Remove ${item.name}`} className="grid size-8 place-items-center rounded-md text-ink/45 hover:bg-sand-light hover:text-brick focus-visible:outline-2 focus-visible:outline-brick disabled:opacity-40">
-              <X aria-hidden="true" className="size-4" />
-            </button>
-          </div>
-        </li>)}
+        {items.map((item, index) => {
+          const summary = summaries?.[index];
+          const formatted = summaries ? summarizeFolder(item, summary) : null;
+          return <li key={item.id} className="flex items-start justify-between gap-3 px-3 py-3">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <Folder aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-brick/80" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="truncate text-sm font-medium text-ink">{item.name}</p>
+                  {formatted?.notConnected ? (
+                    <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">Not connected</span>
+                  ) : null}
+                </div>
+                <p title={`${item.location}${item.relative_path !== "." ? ` / ${item.relative_path}` : ""}`} className="truncate text-xs text-ink/60">{item.location}{item.relative_path !== "." ? ` / ${item.relative_path}` : ""}</p>
+                {formatted?.kindCounts.length ? (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-ink/65">
+                    {formatted.kindCounts.map(({ kind, count }) => {
+                      const KindIcon = folderKindIcon[kind];
+                      return (
+                        <span key={kind} className="inline-flex items-center gap-1 tabular-nums" title={kind}>
+                          <KindIcon aria-hidden="true" className="size-3.5 text-ink/50" />
+                          <span>{count.toLocaleString("en-US")}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-3">
+              {formatted ? (
+                <div className="text-right">
+                  <p className={`text-xs font-semibold ${formatted.notConnected ? "text-ink/70" : "text-ink"}`}>{formatted.headline}</p>
+                  {formatted.detail ? <p className="mt-0.5 text-[11px] text-ink/55">{formatted.detail}</p> : null}
+                </div>
+              ) : (
+                <span className={`text-xs font-medium ${item.available ? "text-emerald-800" : "text-brick"}`}>{item.available ? "Available" : "Disconnected"}</span>
+              )}
+              <button type="button" disabled={disabled} onClick={() => {
+                if (confirmRootRemoval && !window.confirm(`Remove "${item.name}" from the configured roots? Search visibility changes immediately. Exclusions without a remaining root are also removed, and an external indexing run may remove index records. Source files are not deleted.`)) return;
+                onRemove(item.id);
+              }} aria-label={`Remove ${item.name}`} className="grid size-8 place-items-center rounded-md text-ink/45 hover:bg-sand-light hover:text-brick focus-visible:outline-2 focus-visible:outline-brick disabled:opacity-40">
+                <X aria-hidden="true" className="size-4" />
+              </button>
+            </div>
+          </li>;
+        })}
       </ul>}
   </div>;
 }
 
-function FoldersPanel({ settings, volumes, busy, onChange, onBrowseRoot, onBrowseExclusion }: {
-  settings: FolderSettings; volumes: StorageVolume[]; busy: boolean;
+function FoldersPanel({ settings, volumes, indexing, busy, onChange, onBrowseRoot, onBrowseExclusion }: {
+  settings: FolderSettings; volumes: StorageVolume[]; indexing: IndexingStatus | null; busy: boolean;
   onChange: (operation: () => Promise<unknown>, message?: string) => Promise<void>;
   onBrowseRoot: () => void; onBrowseExclusion: (rootId: string) => void;
 }) {
@@ -296,6 +375,7 @@ function FoldersPanel({ settings, volumes, busy, onChange, onBrowseRoot, onBrows
     setExtension("");
   }
   const mounted = volumes.filter((volume) => volume.kind === "mounted");
+  const totalIndexed = indexing?.roots?.reduce((sum, root) => sum + root.indexed, 0) ?? 0;
   return <>
     <Panel title="Connected locations" detail="Mounted drives are listed for selection only. DigUp indexes folders you explicitly add below.">
       {mounted.length === 0 ? <p className="text-xs text-ink/55">No mounted volumes are listed. Use Add a folder to choose an accessible location.</p> :
@@ -306,10 +386,15 @@ function FoldersPanel({ settings, volumes, busy, onChange, onBrowseRoot, onBrows
           </li>)}
         </ul>}
     </Panel>
-    <Panel title="Folders to index" detail="Configured roots are saved immediately. Disconnected roots remain listed and are rechecked before indexing.">
-      <LocationList title="Included roots" empty="No folders selected yet." items={settings.roots} disabled={busy} confirmRootRemoval
+    <Panel title="Folders to index" detail="Configured roots are saved immediately and indexed automatically. Disconnected roots are kept for when they return.">
+      <LocationList title="Included roots" empty="No folders selected yet." items={settings.roots} summaries={indexing?.roots} disabled={busy} confirmRootRemoval
         onRemove={(id) => void onChange(() => settingsApi.removeRoot("folders", id))} />
-      <Button type="button" size="small" disabled={busy} className="mt-3" onClick={onBrowseRoot}>Add a folder</Button>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <Button type="button" size="small" disabled={busy} onClick={onBrowseRoot}>Add a folder</Button>
+        {indexing?.roots?.length ? (
+          <span className="text-xs font-medium text-ink/65 tabular-nums">{totalIndexed.toLocaleString("en-US")} files indexed</span>
+        ) : null}
+      </div>
     </Panel>
     <Panel title="Excluded folders" detail="Exclusions must be inside an included root. They take effect on the next indexing run.">
       <LocationList title="Skipped folders" empty="No folder exclusions." items={settings.excluded_folders} disabled={busy}

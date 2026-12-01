@@ -8,6 +8,7 @@ import sqlite3
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.responses import RedirectResponse
 
+from app.auth.authorization import allowed_request_origins
 from app.auth.database import get_db
 from app.auth.oidc import build_oauth, validate_member_claims
 from app.auth.repository import LoginRejected, audit_failure, authenticate_member
@@ -102,8 +103,8 @@ def session_info(request: Request, response: Response, connection: sqlite3.Conne
 def logout(request: Request, response: Response, connection: sqlite3.Connection = Depends(get_db)):
     settings = _settings(request)
     origin = request.headers.get("origin")
-    expected = settings.public_origin.rstrip("/") if settings.public_origin else str(request.base_url).rstrip("/")
-    if not origin or origin.rstrip("/") != expected:
+    expected_origins = allowed_request_origins(request)
+    if not origin or origin.rstrip("/") not in expected_origins:
         raise HTTPException(status_code=403, detail="Invalid request origin")
     try:
         loaded = load_session(connection, request.cookies.get(SESSION_COOKIE))
@@ -130,6 +131,7 @@ def logout(request: Request, response: Response, connection: sqlite3.Connection 
                 digup.delete_session_handles(user["session_id"])
         response.status_code = 204
         response.headers.append("set-cookie", clear_cookie_header(settings))
+        response.headers["Clear-Site-Data"] = '"cache"'
         return response
     except Exception:
         if connection.in_transaction:

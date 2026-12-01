@@ -16,6 +16,12 @@ export type FaceStatus = {
   };
   worker_state: string;
   scan: FaceScanStatus;
+  enrollment?: {
+    state: string;
+    done: number;
+    total: number;
+    relative_path: string | null;
+  };
 };
 
 export type FaceScanStatus = {
@@ -270,6 +276,7 @@ export const facesApi = {
     json("POST", { root_id, relative_path }),
   ),
   job: (jobId: string) => request<EnrollmentJob>(`/api/faces/jobs/${encodeURIComponent(jobId)}`),
+  activeEnrollment: async () => (await request<{ job: EnrollmentJob | null }>("/api/faces/enrollment/active")).job,
   apply: (jobId: string, edits: EnrollmentEdit[]) => request<NonNullable<EnrollmentJob["apply_result"]>>(
     "/api/faces/enrollment/apply",
     json("POST", { job_id: jobId, edits }),
