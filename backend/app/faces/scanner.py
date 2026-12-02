@@ -444,6 +444,122 @@ def _calibration_for_scan(
     return value
 
 
+class _ReferenceIndex:
+    """Pre-normalized NumPy matrix of individual reference embeddings + per-person centroids."""
+
+    def __init__(self, references: list, negatives: list | None = None):
+        import numpy as np
+
+        self._np = np
+        self.dim = 0
+        self.ref_person_ids: list[str] = []
+        self.ref_matrix = None
+        self.neg_person_ids: list[str] = []
+        self.neg_matrix = None
+
+        grouped: dict[str, list] = {}
+        rows: list = []
+        ids: list[str] = []
+        for person_id, vec in references:
+            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+            if arr.size == 0 or not np.all(np.isfinite(arr)):
+                continue
+            if self.dim == 0:
+                self.dim = int(arr.size)
+            elif arr.size != self.dim:
+                continue
+            norm = float(np.linalg.norm(arr))
+            if norm <= 0.0:
+                continue
+            unit = arr / norm
+            rows.append(unit)
+            ids.append(person_id)
+            grouped.setdefault(person_id, []).append(unit)
+
+        # Append one L2-normalized centroid per person with >= 2 reference photos
+        for person_id, vecs in grouped.items():
+            if len(vecs) < 2:
+                continue
+            centroid = np.mean(np.stack(vecs, axis=0), axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 0.0:
+                rows.append(centroid / c_norm)
+                ids.append(person_id)
+
+        if rows:
+            self.ref_matrix = np.stack(rows, axis=0)
+            self.ref_person_ids = ids
+
+        neg_rows: list = []
+        neg_ids: list[str] = []
+        for person_id, vec in negatives or ():
+            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+            if arr.size != self.dim or self.dim == 0 or not np.all(np.isfinite(arr)):
+                continue
+            norm = float(np.linalg.norm(arr))
+            if norm <= 0.0:
+                continue
+            neg_rows.append(arr / norm)
+            neg_ids.append(person_id)
+        if neg_rows:
+            self.neg_matrix = np.stack(neg_rows, axis=0)
+            self.neg_person_ids = neg_ids
+
+    def match(
+        self,
+        embedding: tuple[float, ...],
+        *,
+        minimum_scores: dict[str, float] | None = None,
+        default_minimum: float = 0.45,
+    ) -> tuple[str | None, float, float]:
+        if self.ref_matrix is None or self.dim == 0:
+            return None, -1.0, -1.0
+        np = self._np
+        query = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        if query.size != self.dim or not np.all(np.isfinite(query)):
+            return None, -1.0, -1.0
+        q_norm = float(np.linalg.norm(query))
+        if q_norm <= 0.0:
+            return None, -1.0, -1.0
+        unit_q = query / q_norm
+
+        sims = self.ref_matrix @ unit_q
+        best: dict[str, float] = {}
+        for person_id, raw_score in zip(self.ref_person_ids, sims.tolist()):
+            score = float(raw_score)
+            if score > best.get(person_id, -1.0):
+                best[person_id] = score
+        if not best:
+            return None, -1.0, -1.0
+
+        nearest_negative: dict[str, float] = {}
+        if self.neg_matrix is not None:
+            neg_sims = self.neg_matrix @ unit_q
+            for person_id, raw_score in zip(self.neg_person_ids, neg_sims.tolist()):
+                score = float(raw_score)
+                if score > nearest_negative.get(person_id, -1.0):
+                    nearest_negative[person_id] = score
+
+        score_ranked = sorted(best.items(), key=lambda item: item[1], reverse=True)
+        eligible = []
+        for person_id, score in score_ranked:
+            required = max(
+                default_minimum,
+                (minimum_scores or {}).get(person_id, default_minimum),
+                nearest_negative.get(person_id, -1.0) + 0.05,
+            )
+            if score >= required:
+                eligible.append((person_id, score))
+        if not eligible:
+            return None, score_ranked[0][1], score_ranked[1][1] if len(score_ranked) > 1 else -1.0
+        person_id, score = eligible[0]
+        runner_up = max(
+            (other_score for other_id, other_score in best.items() if other_id != person_id),
+            default=-1.0,
+        )
+        return person_id, score, runner_up
+
+
 def _match_person(
     embedding: tuple[float, ...],
     references: list,
@@ -451,35 +567,14 @@ def _match_person(
     negatives: list | None = None,
     minimum_scores: dict[str, float] | None = None,
     default_minimum: float = 0.45,
+    index: _ReferenceIndex | None = None,
 ) -> tuple[str | None, float, float]:
-    best: dict[str, float] = {}
-    for person_id, reference in references:
-        score = _cosine(embedding, reference)
-        best[person_id] = max(score, best.get(person_id, -1.0))
-    if not best:
-        return None, -1.0, -1.0
-    nearest_negative: dict[str, float] = {}
-    for person_id, negative in negatives or ():
-        score = _cosine(embedding, negative)
-        nearest_negative[person_id] = max(score, nearest_negative.get(person_id, -1.0))
-    score_ranked = sorted(best.items(), key=lambda item: item[1], reverse=True)
-    eligible = []
-    for person_id, score in score_ranked:
-        required = max(
-            default_minimum,
-            (minimum_scores or {}).get(person_id, default_minimum),
-            nearest_negative.get(person_id, -1.0) + 0.05,
-        )
-        if score >= required:
-            eligible.append((person_id, score))
-    if not eligible:
-        return None, score_ranked[0][1], score_ranked[1][1] if len(score_ranked) > 1 else -1.0
-    person_id, score = eligible[0]
-    runner_up = max(
-        (other_score for other_id, other_score in best.items() if other_id != person_id),
-        default=-1.0,
+    matcher = index if index is not None else _ReferenceIndex(references, negatives)
+    return matcher.match(
+        embedding,
+        minimum_scores=minimum_scores,
+        default_minimum=default_minimum,
     )
-    return person_id, score, runner_up
 
 
 def _read_control(control_path: Path) -> dict:
@@ -609,7 +704,9 @@ def _prepare_detections(
         and -1 <= value["auto_accept"] <= 1
     }
     auto_accept_enabled = calibration.get("auto_accept_enabled") is True
-    spotted_video_people: set[str] = set()
+    ref_index = _ReferenceIndex(references, negatives)
+    best_video_records: dict[str, dict] = {}
+    high_conf_video_people: set[str] = set()
     target_video_people = (
         {person_id} if person_id is not None else {ref[0] for ref in references}
     )
@@ -631,13 +728,16 @@ def _prepare_detections(
                 negatives=negatives,
                 minimum_scores=minimum_scores,
                 default_minimum=config.same_person_min_similarity,
+                index=ref_index,
             )
             if matched_person is None or score < config.same_person_min_similarity:
                 continue
             if person_id is not None and matched_person != person_id:
                 continue
-            if media.kind == "video" and matched_person in spotted_video_people:
-                continue
+            if media.kind == "video":
+                prev_best = best_video_records.get(matched_person)
+                if prev_best is not None and score <= prev_best["match_score"]:
+                    continue
             pose_estimate = _pose(face, config.profile_pose_ratio)
             lighting_mean, lighting_std = _lighting(bgr, face.bbox)
             person_auto_threshold = auto_thresholds.get(matched_person, auto_threshold)
@@ -653,14 +753,12 @@ def _prepare_detections(
                 and score >= person_auto_threshold
             )
             status = "auto" if (calibrated_auto or configured_auto) else "review"
-            if media.kind == "video":
-                spotted_video_people.add(matched_person)
             detection_id = uuid.uuid4().hex
             clamped_x = max(0.0, min(1.0, x / rgb.width))
             clamped_y = max(0.0, min(1.0, y / rgb.height))
             clamped_right = max(clamped_x, min(1.0, (x + width) / rgb.width))
             clamped_bottom = max(clamped_y, min(1.0, (y + height) / rgb.height))
-            records.append({
+            record = {
                 "id": detection_id,
                 "frame_ms": frame_ms,
                 "bbox": json.dumps(
@@ -688,9 +786,17 @@ def _prepare_detections(
                     struct.pack(f"<{len(embedding)}f", *embedding),
                     associated_data=f"detection:{detection_id}".encode(),
                 ),
-            })
-        if media.kind == "video" and target_video_people and target_video_people.issubset(spotted_video_people):
+            }
+            if media.kind == "video":
+                best_video_records[matched_person] = record
+                if score >= 0.70:
+                    high_conf_video_people.add(matched_person)
+            else:
+                records.append(record)
+        if media.kind == "video" and target_video_people and target_video_people.issubset(high_conf_video_people):
             break
+    if media.kind == "video":
+        records.extend(best_video_records.values())
     after = _verify_media_identity(media)
     if (after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns
             or after.st_ino != before.st_ino or after.st_dev != before.st_dev):

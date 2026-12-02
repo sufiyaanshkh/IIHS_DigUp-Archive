@@ -316,6 +316,22 @@ class FacesAutoPipelineTests(unittest.TestCase):
             ["CPUExecutionProvider"],
         )
 
+    def test_vectorized_match_person_uses_centroid_and_handles_edge_cases(self) -> None:
+        from app.faces.scanner import _match_person
+
+        refs = [
+            ("p1", (0.8, 0.6, 0.0)),
+            ("p1", (0.8, -0.6, 0.0)),
+            ("p2", (0.0, 0.0, 1.0)),
+        ]
+        person_id, score, runner_up = _match_person((1.0, 0.0, 0.0), refs, default_minimum=0.40)
+        self.assertEqual(person_id, "p1")
+        self.assertGreater(score, 0.99)
+        self.assertAlmostEqual(runner_up, 0.0, places=4)
+
+        self.assertEqual(_match_person((0.0, 0.0, 0.0), refs, default_minimum=0.40)[0], None)
+        self.assertEqual(_match_person((1.0, 0.0, 0.0), [], default_minimum=0.40), (None, -1.0, -1.0))
+
 
 if __name__ == "__main__":
     unittest.main()
