@@ -242,6 +242,60 @@ class FacesAutoPipelineTests(unittest.TestCase):
         self.assertGreaterEqual(_MAX_PHOTO_BYTES, 10 * 1024 * 1024 * 1024)
         self.assertGreaterEqual(_MAX_IMAGE_BYTES, 10 * 1024 * 1024 * 1024)
 
+    def test_download_models_arcface_l_extracts_only_detector_and_recognizer(self) -> None:
+        import hashlib
+        import io
+        import zipfile
+        from app.faces.models import download_models
+
+        det_bytes = b"det10g-onnx-payload"
+        rec_bytes = b"w600k-r50-onnx-payload"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("buffalo_l/det_10g.onnx", det_bytes)
+            zf.writestr("buffalo_l/w600k_r50.onnx", rec_bytes)
+            zf.writestr("buffalo_l/genderage.onnx", b"must-not-be-extracted")
+            zf.writestr("../escape.onnx", b"must-not-escape")
+        zip_bytes = buf.getvalue()
+
+        manifest = {
+            "model_id": "insightface-buffalo-l-scrfd10g-w600k-r50",
+            "archive": {
+                "url": "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip",
+                "sha256": hashlib.sha256(zip_bytes).hexdigest(),
+                "size": len(zip_bytes),
+            },
+            "detector": {
+                "filename": "det_10g.onnx",
+                "sha256": hashlib.sha256(det_bytes).hexdigest(),
+                "size": len(det_bytes),
+            },
+            "recognizer": {
+                "filename": "w600k_r50.onnx",
+                "sha256": hashlib.sha256(rec_bytes).hexdigest(),
+                "size": len(rec_bytes),
+            },
+        }
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        model_dir = self.tmp / "arcface_models"
+        det_path, rec_path = download_models(
+            model_dir,
+            manifest=manifest,
+            profile="arcface_l",
+            opener=lambda _url, timeout=60: _FakeResp(zip_bytes),
+        )
+        self.assertEqual(det_path.read_bytes(), det_bytes)
+        self.assertEqual(rec_path.read_bytes(), rec_bytes)
+        self.assertFalse((model_dir / "genderage.onnx").exists())
+        self.assertFalse((self.tmp / "escape.onnx").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
