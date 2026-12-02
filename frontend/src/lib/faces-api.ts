@@ -327,4 +327,8 @@ export const facesApi = {
     "/api/faces/calibration/auto-accept",
     json("PUT", { enabled }),
   ),
+  reset: () => request<{ reset: boolean; cleared_people: number; cleared_media: number }>(
+    "/api/faces/reset",
+    json("POST", {}),
+  ),
 };

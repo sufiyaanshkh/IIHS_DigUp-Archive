@@ -130,8 +130,6 @@ def _select_ort_providers(
         return matched
     if "CUDAExecutionProvider" in available:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    if "CoreMLExecutionProvider" in available:
-        return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 
@@ -190,22 +188,28 @@ class ArcFaceAdapter:
         options.intra_op_num_threads = max(1, int(max_threads))
         options.inter_op_num_threads = 1
         providers = _select_ort_providers(ort.get_available_providers())
+        self._det_path = str(detector_path)
+        self._rec_path = str(recognizer_path)
+        self._ort = ort
+        self._ort_options = options
+        self._providers = providers
         try:
             self._det_session = ort.InferenceSession(
-                str(detector_path), sess_options=options, providers=providers
+                self._det_path, sess_options=options, providers=providers
             )
             self._rec_session = ort.InferenceSession(
-                str(recognizer_path), sess_options=options, providers=providers
+                self._rec_path, sess_options=options, providers=providers
             )
         except Exception:
             if providers == ["CPUExecutionProvider"]:
                 raise FaceModelUnavailable("ONNX Runtime could not load the SCRFD/ArcFace models")
+            self._providers = ["CPUExecutionProvider"]
             try:
                 self._det_session = ort.InferenceSession(
-                    str(detector_path), sess_options=options, providers=["CPUExecutionProvider"]
+                    self._det_path, sess_options=options, providers=self._providers
                 )
                 self._rec_session = ort.InferenceSession(
-                    str(recognizer_path), sess_options=options, providers=["CPUExecutionProvider"]
+                    self._rec_path, sess_options=options, providers=self._providers
                 )
             except Exception as exc:
                 raise FaceModelUnavailable("ONNX Runtime could not load the SCRFD/ArcFace models") from exc
@@ -236,7 +240,16 @@ class ArcFaceAdapter:
         blob = cv2.dnn.blobFromImage(
             canvas, 1.0 / 128.0, (self._det_size, self._det_size), (127.5, 127.5, 127.5), swapRB=True
         )
-        outputs = self._det_session.run(self._det_output_names, {self._det_input_name: blob})
+        try:
+            outputs = self._det_session.run(self._det_output_names, {self._det_input_name: blob})
+        except Exception:
+            if self._providers == ["CPUExecutionProvider"]:
+                raise
+            self._providers = ["CPUExecutionProvider"]
+            self._det_session = self._ort.InferenceSession(
+                self._det_path, sess_options=self._ort_options, providers=self._providers
+            )
+            outputs = self._det_session.run(self._det_output_names, {self._det_input_name: blob})
         fmc = 3
         strides = (8, 16, 32)
         num_anchors = 2

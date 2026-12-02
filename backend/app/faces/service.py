@@ -516,6 +516,56 @@ class FaceService:
                 raise
         return result
 
+    async def reset_face_data(
+        self,
+        *,
+        actor_user_id: str,
+        request_id: str | None,
+    ) -> dict:
+        """Clear all enrolled people, embeddings, and scan detections while keeping faces enabled."""
+        await self._stop_scan_for_purge()
+        for job in list(self._jobs.values()):
+            job.cancelled.set()
+            if job.task is not None and not job.task.done():
+                job.task.cancel()
+                await asyncio.gather(job.task, return_exceptions=True)
+        self._jobs.clear()
+
+        def _clear_tables() -> tuple[int, int]:
+            with connect(self.config) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                people_count = connection.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+                media_count = connection.execute("SELECT COUNT(*) FROM media_files").fetchone()[0]
+                for table in (
+                    "review",
+                    "detections",
+                    "face_hard_negatives",
+                    "enrollment_images",
+                    "enrollment_sources",
+                    "people",
+                    "media_files",
+                ):
+                    connection.execute(f"DELETE FROM {table}")
+                connection.execute(
+                    "DELETE FROM pipeline_meta WHERE key IN ('media_scan', 'pending_enrollment')"
+                )
+                audit(
+                    connection,
+                    actor_user_id=actor_user_id,
+                    request_id=request_id,
+                    action="face_data.reset",
+                    details={"cleared_people": people_count, "cleared_media": media_count},
+                )
+                connection.commit()
+                return int(people_count), int(media_count)
+
+        cleared_people, cleared_media = await asyncio.to_thread(_clear_tables)
+        return {
+            "reset": True,
+            "cleared_people": cleared_people,
+            "cleared_media": cleared_media,
+        }
+
     async def kill_switch(
         self,
         *,

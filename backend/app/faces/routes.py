@@ -607,6 +607,25 @@ def create_router(service: FaceService) -> APIRouter:
         except sqlite3.Error as exc:
             raise HTTPException(status_code=503, detail="Retention purge could not complete") from exc
 
+    @router.post(
+        "/reset", dependencies=[Depends(require_enabled_for(*_ADMIN))]
+    )
+    async def reset_face_data(
+        request: Request,
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
+        _csrf: None = Depends(require_csrf),
+    ) -> dict:
+        audit_action(request, actor, "faces.reset")
+        try:
+            return await service.reset_face_data(
+                actor_user_id=actor.user_id,
+                request_id=getattr(request.state, "request_id", None),
+            )
+        except ScanUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Face data reset could not complete") from exc
+
     @router.post("/kill-switch")
     async def activate_kill_switch(
         body: KillSwitchRequest,

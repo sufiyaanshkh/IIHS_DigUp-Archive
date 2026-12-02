@@ -303,13 +303,17 @@ class FacesAutoPipelineTests(unittest.TestCase):
             _select_ort_providers(["CUDAExecutionProvider", "CPUExecutionProvider"]),
             ["CUDAExecutionProvider", "CPUExecutionProvider"],
         )
+        # CoreML fails on dynamic-shape SCRFD at det_size=1024 so CPU is default on macOS unless overridden
         self.assertEqual(
             _select_ort_providers(["CoreMLExecutionProvider", "CPUExecutionProvider"]),
-            ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+            ["CPUExecutionProvider"],
         )
         self.assertEqual(
-            _select_ort_providers(["CPUExecutionProvider"]),
-            ["CPUExecutionProvider"],
+            _select_ort_providers(
+                ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+                override="CoreMLExecutionProvider",
+            ),
+            ["CoreMLExecutionProvider", "CPUExecutionProvider"],
         )
         self.assertEqual(
             _select_ort_providers(["CUDAExecutionProvider", "CPUExecutionProvider"], override="cpu"),
@@ -366,6 +370,29 @@ class FacesAutoPipelineTests(unittest.TestCase):
         )
         self.assertEqual([p["display_name"] for p in prepared.people], ["Priya Nair"])
         self.assertEqual(prepared.people[0]["usable_photos"], 1)
+
+    def test_reset_face_data_clears_enrollments_and_keeps_faces_enabled(self) -> None:
+        from app.faces.db import connect
+
+        config = FacesConfig(
+            data_dir=self.tmp / "faces_reset",
+            model_dir=self.tmp / "models_reset",
+            encryption_key=b"k" * 32,
+        )
+        init_db(config)
+        with connect(config) as conn:
+            conn.execute(
+                "INSERT INTO people(id,display_name,normalized_name,status,consent_state,created_at) "
+                "VALUES('p1','Priya Nair','priya nair','active','lawful_basis','now')"
+            )
+            conn.commit()
+        service = FaceService(config=config)
+        service.database_path = config.data_dir / "faces.sqlite"
+        result = asyncio.run(service.reset_face_data(actor_user_id="admin-1", request_id="req-1"))
+        self.assertEqual(result, {"reset": True, "cleared_people": 1, "cleared_media": 0})
+        self.assertTrue(service.is_enabled())
+        with connect(config) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM people").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

@@ -101,6 +101,7 @@ export function PeoplePanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [autoEnrollDirect, setAutoEnrollDirect] = useState(true);
   const [autoAppliedJobId, setAutoAppliedJobId] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   const refreshPeople = useCallback(async () => {
     const [nextPeople, configuredNotice, nextScanStatus] = await Promise.all([
@@ -487,6 +488,29 @@ export function PeoplePanel({
     }
   }
 
+  async function resetFacialData() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await facesApi.reset();
+      setJob(null);
+      setDrafts({});
+      setPeople([]);
+      setPersonDrafts({});
+      setAutoAppliedJobId(null);
+      setConfirmReset(false);
+      setNotice(
+        `Facial data reset (${result.cleared_people} enrolled people and ${result.cleared_media} scanned media records cleared). DigUp archive index is untouched.`,
+      );
+      await Promise.all([refreshPeople(), refreshAudit()]);
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : "Facial data could not be reset.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const selectedCount = job?.people.filter((person) =>
     !person.skipped && !drafts[person.folder]?.skip).length ?? 0;
 
@@ -506,6 +530,21 @@ export function PeoplePanel({
         <div className="space-y-4 px-4 py-4 sm:px-5">
           <div className="flex flex-wrap items-center gap-3">
             <Button type="button" size="small" disabled={busy || loading} onClick={onBrowseRoot}>Choose enrollment folder</Button>
+            {!confirmReset ? (
+              <Button type="button" variant="outline" size="small" disabled={busy || loading} onClick={() => setConfirmReset(true)}>
+                Reset facial data
+              </Button>
+            ) : (
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-md border border-brick/35 bg-[#fff6f3] px-2.5 py-1.5">
+                <span className="text-xs font-medium text-brick">Clear all enrolled people &amp; face detections?</span>
+                <Button type="button" size="small" disabled={busy} onClick={() => void resetFacialData()}>
+                  Confirm reset
+                </Button>
+                <Button type="button" variant="outline" size="small" disabled={busy} onClick={() => setConfirmReset(false)}>
+                  Cancel
+                </Button>
+              </div>
+            )}
             <label className="inline-flex items-center gap-2 text-xs text-ink/75">
               <input
                 type="checkbox"
