@@ -325,6 +325,77 @@ async def _text_person_search(
                 if len(hits) >= body.limit:
                     break
             response_total = total
+            warning_text = raw.get("warning")
+            if len(hits) < body.limit and search_limit == 2000 and body.people:
+                seen_keys = {
+                    (entry[2]["root_id"], entry[2]["relative_path"], entry[2]["size"], entry[2]["mtime_ns"])
+                    for entry in matched_entries
+                }
+                all_appearances, all_total = search_appearances(
+                    face_service.config,
+                    people_ids=tuple(body.people),
+                    people_mode=body.people_mode,
+                    exclude_people=tuple(body.exclude_people),
+                    limit=max(body.limit * 4, 200),
+                    offset=0,
+                    modified_from_ns=modified_from_ns,
+                    modified_before_ns=modified_before_ns,
+                )
+                kind_set = set(body.kinds) if body.kinds else None
+                remaining = [
+                    item for item in all_appearances
+                    if (item["root_id"], item["relative_path"], item["size"], item["mtime_ns"]) not in seen_keys
+                    and (kind_set is None or item["kind"] in kind_set)
+                ]
+                tokens = [t.casefold() for t in body.query.split() if len(t) >= 2]
+                path_matched = [
+                    item for item in remaining
+                    if tokens and any(token in item["relative_path"].casefold() for token in tokens)
+                ]
+                extras = path_matched[: max(0, body.limit - len(hits))]
+                used_gallery_fallback = False
+                if not hits and not extras and remaining:
+                    extras = remaining[: body.limit]
+                    used_gallery_fallback = True
+                if extras:
+                    current_extras = attach_current_index_paths(adapter.settings, extras)
+                    extra_raw_hits = [
+                        {
+                            "path": str(item["path"]),
+                            "kind": item["kind"],
+                            "segment": "visual" if item["kind"] == "video" else "name",
+                            "loc": item["frame_ms"] / 1000 if item["frame_ms"] is not None else 0,
+                            "score": 0.0,
+                            "excerpt": None,
+                            "info": {},
+                            "modified": item["mtime_ns"] / 1_000_000_000,
+                            "size": item["size"],
+                        }
+                        for item in current_extras
+                    ]
+                    extra_registered = adapter.register_hits(
+                        extra_raw_hits,
+                        session.session_id,
+                        session_secret=session.session_secret or session.session_id,
+                    )
+                    for item, safe in zip(current_extras, extra_registered):
+                        if safe is None:
+                            continue
+                        safe["people"] = item["people"]
+                        safe["match_band"] = item["match_band"]
+                        safe["frame_ms"] = item["frame_ms"]
+                        hits.append(safe)
+                        for person in item["people"]:
+                            facets[(person["id"], person["name"])] += 1
+                        if len(hits) >= body.limit:
+                            break
+                    response_total = max(response_total, len(hits), all_total if used_gallery_fallback else len(hits))
+                    if used_gallery_fallback:
+                        fallback_msg = (
+                            f"No exact scene matches for '{body.query}' with the selected people; "
+                            "showing their indexed appearances."
+                        )
+                        warning_text = f"{warning_text}; {fallback_msg}" if warning_text else fallback_msg
             if len(hits) >= body.limit or search_limit == 2000:
                 return {
                     "query": body.query,
@@ -332,7 +403,7 @@ async def _text_person_search(
                     "meaning": raw.get("meaning", False),
                     "strong": strong,
                     "timings_ms": raw.get("ms", {}),
-                    "warning": raw.get("warning"),
+                    "warning": warning_text,
                     "total": response_total,
                     "hits": hits,
                     "people_facets": [

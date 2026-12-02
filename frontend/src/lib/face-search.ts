@@ -41,6 +41,15 @@ export function trailingPersonMention(value: string): { query: string; filter: s
   };
 }
 
+export function trailingNameToken(value: string): { query: string; token: string } | null {
+  const match = /(?:^|[\s_])([A-Za-z][A-Za-z0-9'-]{1,})$/.exec(value);
+  if (!match) return null;
+  return {
+    query: value.slice(0, match.index).trimEnd(),
+    token: match[1],
+  };
+}
+
 export function removePersonName(query: string, name: string): string {
   const index = query.toLocaleLowerCase().indexOf(name.toLocaleLowerCase());
   return index < 0

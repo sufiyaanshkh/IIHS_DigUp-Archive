@@ -87,7 +87,7 @@ test("person-aware search sends filters only when supplied", async () => {
 });
 
 test("person filters serialize as URL state and @ mentions are removed from DigUp text", () => {
-  const { parseFaceSearchUrl, replaceFaceSearchUrl, trailingPersonMention, removePersonName, personSearchBanner } =
+  const { parseFaceSearchUrl, replaceFaceSearchUrl, trailingPersonMention, trailingNameToken, removePersonName, personSearchBanner } =
     loadSource("src/lib/face-search.ts");
   const state = {
     people: ["person-1", "person-2"],
@@ -99,6 +99,9 @@ test("person filters serialize as URL state and @ mentions are removed from DigU
   assert.deepEqual(parseFaceSearchUrl(`?${encoded}`), state);
   assert.deepEqual(trailingPersonMention("notes with @Pri"), { query: "notes with", filter: "Pri" });
   assert.equal(trailingPersonMention("notes @Pri and more"), null);
+  assert.deepEqual(trailingNameToken("conference Pri"), { query: "conference", token: "Pri" });
+  assert.deepEqual(trailingNameToken("Suf"), { query: "", token: "Suf" });
+  assert.equal(trailingNameToken("a"), null);
   assert.equal(removePersonName("Photos of Priya Sharma from 2024", "Priya Sharma"), "Photos of from 2024");
   assert.equal(personSearchBanner({ limited_to_top: true, widened_to: 500 }),
     "Showing matches within the top 500 text results.");

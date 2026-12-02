@@ -13,7 +13,7 @@ import type { FaceStatus } from "@/lib/faces-api";
 import { useSearchStore } from "@/store/search-store";
 import { SessionActions } from "@/components/auth/session-actions";
 import { PeopleSearchPicker } from "@/components/archive/people-search-picker";
-import { trailingPersonMention } from "@/lib/face-search";
+import { trailingNameToken, trailingPersonMention } from "@/lib/face-search";
 
 type Props = {
   canManageArchive: boolean;
@@ -64,6 +64,7 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
   const [peoplePickerOpen, setPeoplePickerOpen] = useState(false);
   const [peoplePickerFilter, setPeoplePickerFilter] = useState("");
   const [activePeopleIndex, setActivePeopleIndex] = useState(0);
+  const [pendingQueryWithoutName, setPendingQueryWithoutName] = useState<string | null>(null);
   const { register, control, setValue, formState: { errors } } = useForm<SearchValues>({
     resolver: zodResolver(searchSchema),
     mode: "onChange",
@@ -85,6 +86,11 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
     if (!selectedPeople.includes(personId) && !excludedPeople.includes(personId) && selectedPeople.length + excludedPeople.length < 10) {
       onPeopleChange([...selectedPeople, personId]);
     }
+    if (pendingQueryWithoutName !== null) {
+      setValue("query", pendingQueryWithoutName);
+      setQuery(pendingQueryWithoutName);
+      setPendingQueryWithoutName(null);
+    }
     setPeoplePickerOpen(false);
     setPeoplePickerFilter("");
   }
@@ -101,18 +107,36 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
     onPeopleChange(selectedPeople.filter((id) => id !== personId));
     onExcludedPeopleChange(excludedPeople.filter((id) => id !== personId));
   }
-  function updateQuery(value: string) {
-    const mention = facesEnabled ? trailingPersonMention(value) : null;
+  function updateQuery(nextValue: string) {
+    const mention = facesEnabled ? trailingPersonMention(nextValue) : null;
     if (mention) {
       setValue("query", mention.query);
       setQuery(mention.query);
       setPeoplePickerFilter(mention.filter);
+      setPendingQueryWithoutName(null);
       setActivePeopleIndex(0);
       setPeoplePickerOpen(true);
-    } else {
-      setQuery(value);
-      setPeoplePickerOpen(false);
+      return;
     }
+    setQuery(nextValue);
+    const nameToken = facesEnabled ? trailingNameToken(nextValue) : null;
+    if (nameToken) {
+      const needle = nameToken.token.toLocaleLowerCase();
+      const hasMatch = facePeople.some((person) =>
+        !selectedPeople.includes(person.id)
+        && !excludedPeople.includes(person.id)
+        && person.display_name.toLocaleLowerCase().split(/\s+/).some((part) => part.startsWith(needle)),
+      );
+      if (hasMatch) {
+        setPeoplePickerFilter(nameToken.token);
+        setPendingQueryWithoutName(nameToken.query);
+        setActivePeopleIndex(0);
+        setPeoplePickerOpen(true);
+        return;
+      }
+    }
+    setPendingQueryWithoutName(null);
+    setPeoplePickerOpen(false);
   }
 
   return (
@@ -130,7 +154,7 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
             aria-label="Search the archive"
             aria-invalid={Boolean(errors.query)}
             aria-describedby={errors.query ? "search-error" : undefined}
-            placeholder={facesEnabled ? "Search photos, videos, documents, or type @name…" : "Search photos, videos, or documents…"}
+            placeholder={facesEnabled ? "Search photos, videos, documents, or type a person's name…" : "Search photos, videos, or documents…"}
             onChange={(event) => {
               void field.onChange(event);
               if (!composing.current && !("isComposing" in event.nativeEvent && event.nativeEvent.isComposing === true)) {
@@ -153,8 +177,9 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
                 }
                 if (event.key === "Enter" && peopleOptions[activePeopleIndex]) {
                   event.preventDefault();
+                  const nextQuery = pendingQueryWithoutName ?? value ?? "";
                   addPerson(peopleOptions[activePeopleIndex].id);
-                  setValue("query", value ?? "");
+                  setValue("query", nextQuery);
                   return;
                 }
                 if (event.key === "Escape") {

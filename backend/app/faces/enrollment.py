@@ -30,9 +30,9 @@ _IMAGE_EXTENSIONS = {
 } | _RAW_IMAGE_EXTENSIONS
 _MAX_PEOPLE = max(1, min(20000, int(os.getenv("IIHS_FACES_MAX_PEOPLE", "5000"))))
 _MAX_PHOTOS_PER_PERSON = 10
-_MAX_PHOTO_BYTES = 150 * 1024 * 1024
+_MAX_PHOTO_BYTES = 10 * 1024 * 1024 * 1024
 _MAX_CSV_BYTES = 1024 * 1024
-_MAX_IMAGE_PIXELS = 100_000_000
+_MAX_IMAGE_PIXELS = 500_000_000
 _MAX_DIRECTORY_ENTRIES = 10_000
 _NAMESPACE = uuid.UUID("00fbab9d-355e-4be7-80e9-268fa98d34d0")
 
@@ -170,28 +170,56 @@ def _open_image(data: bytes):
         raise EnrollmentError("Image could not be decoded") from exc
 
 
-def _decode_raw_if_needed(photo_path: Path, raw_bytes: bytes) -> bytes:
-    if photo_path.suffix.casefold() not in _RAW_IMAGE_EXTENSIONS:
-        return raw_bytes
-    sips = shutil.which("sips")
-    if sips is None:
-        return raw_bytes
-    with tempfile.TemporaryDirectory(prefix="digup-enroll-raw-") as directory:
-        converted = Path(directory) / "converted.jpg"
-        try:
-            result = subprocess.run(
-                [sips, "-s", "format", "jpeg", "-Z", "2048", str(photo_path), "--out", str(converted)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise EnrollmentError("RAW image could not be decoded") from exc
-        if result.returncode == 0 and converted.is_file():
-            return _read_stable_file(converted, limit=_MAX_PHOTO_BYTES)
-    return raw_bytes
+def _hash_stable_file(path: Path, *, limit: int) -> str:
+    """Compute SHA-256 of a regular file in 4 MB chunks without buffering multi-GB files in RAM."""
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or path.is_symlink() or before.st_size > limit:
+        raise EnrollmentError("File is not a supported regular file or exceeds the size limit")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise EnrollmentError("File changed while it was being opened")
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            while True:
+                chunk = handle.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise EnrollmentError("File exceeds the size limit")
+                hasher.update(chunk)
+        after = os.fstat(descriptor)
+        if (after.st_size, after.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns):
+            raise EnrollmentError("File changed while it was being read")
+        return hasher.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def _decode_raw_if_needed(photo_path: Path) -> bytes:
+    if photo_path.suffix.casefold() in _RAW_IMAGE_EXTENSIONS:
+        sips = shutil.which("sips")
+        if sips is not None:
+            with tempfile.TemporaryDirectory(prefix="digup-enroll-raw-") as directory:
+                converted = Path(directory) / "converted.jpg"
+                try:
+                    result = subprocess.run(
+                        [sips, "-s", "format", "jpeg", "-Z", "2048", str(photo_path), "--out", str(converted)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=60,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise EnrollmentError("RAW image could not be decoded") from exc
+                if result.returncode == 0 and converted.is_file():
+                    return _read_stable_file(converted, limit=_MAX_PHOTO_BYTES)
+    return _read_stable_file(photo_path, limit=_MAX_PHOTO_BYTES)
 
 
 def _sharpness(bgr) -> float:
@@ -457,9 +485,8 @@ def prepare_enrollment(
                 "crop_id": None,
             }
             try:
-                raw = _read_stable_file(photo_path, limit=_MAX_PHOTO_BYTES)
-                digest = hashlib.sha256(raw).hexdigest()
-                decoded_bytes = _decode_raw_if_needed(photo_path, raw)
+                digest = _hash_stable_file(photo_path, limit=_MAX_PHOTO_BYTES)
+                decoded_bytes = _decode_raw_if_needed(photo_path)
                 rgb, image = _open_image(decoded_bytes)
                 sharpness = _sharpness(image)
                 detections = _filter_enrollment_detections(_detect(adapter, image), config)
