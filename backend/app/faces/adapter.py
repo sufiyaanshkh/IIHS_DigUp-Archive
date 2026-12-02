@@ -115,6 +115,26 @@ class YuNetSFaceAdapter:
         return tuple(float(value) for value in flattened)
 
 
+def _select_ort_providers(
+    available: Sequence[str],
+    override: str | None = None,
+) -> list[str]:
+    mode = (override if override is not None else os.getenv("IIHS_FACES_ORT_PROVIDERS", "")).strip().lower()
+    if mode == "cpu":
+        return ["CPUExecutionProvider"]
+    if mode:
+        requested = [item.strip() for item in mode.split(",") if item.strip()]
+        matched = [p for p in available if p.lower() in requested]
+        if "CPUExecutionProvider" not in matched:
+            matched.append("CPUExecutionProvider")
+        return matched
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if "CoreMLExecutionProvider" in available:
+        return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
 class ArcFaceAdapter:
     """SCRFD-10G detector + ArcFace ResNet-50 (512-dim) via ONNX Runtime.
 
@@ -134,9 +154,10 @@ class ArcFaceAdapter:
         self,
         model_dir: Path,
         *,
-        confidence_threshold: float = 0.5,
+        confidence_threshold: float = 0.4,
         nms_threshold: float = 0.4,
         max_threads: int = 2,
+        det_size: int = 1024,
     ):
         if os.getenv("IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS", "").strip().lower() not in {
             "1", "true", "yes", "on"
@@ -162,21 +183,32 @@ class ArcFaceAdapter:
         self._np = np
         self._confidence_threshold = max(0.05, float(confidence_threshold))
         self._nms_threshold = float(nms_threshold)
-        self._det_size = 640
+        self._det_size = max(320, min(1280, int(det_size)))
         self._center_cache: dict[tuple[int, int, int], object] = {}
 
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, int(max_threads))
         options.inter_op_num_threads = 1
+        providers = _select_ort_providers(ort.get_available_providers())
         try:
             self._det_session = ort.InferenceSession(
-                str(detector_path), sess_options=options, providers=["CPUExecutionProvider"]
+                str(detector_path), sess_options=options, providers=providers
             )
             self._rec_session = ort.InferenceSession(
-                str(recognizer_path), sess_options=options, providers=["CPUExecutionProvider"]
+                str(recognizer_path), sess_options=options, providers=providers
             )
-        except Exception as exc:
-            raise FaceModelUnavailable("ONNX Runtime could not load the SCRFD/ArcFace models") from exc
+        except Exception:
+            if providers == ["CPUExecutionProvider"]:
+                raise FaceModelUnavailable("ONNX Runtime could not load the SCRFD/ArcFace models")
+            try:
+                self._det_session = ort.InferenceSession(
+                    str(detector_path), sess_options=options, providers=["CPUExecutionProvider"]
+                )
+                self._rec_session = ort.InferenceSession(
+                    str(recognizer_path), sess_options=options, providers=["CPUExecutionProvider"]
+                )
+            except Exception as exc:
+                raise FaceModelUnavailable("ONNX Runtime could not load the SCRFD/ArcFace models") from exc
 
         self._det_input_name = self._det_session.get_inputs()[0].name
         self._det_output_names = [item.name for item in self._det_session.get_outputs()]
@@ -324,6 +356,7 @@ def create_adapter(config) -> FaceModelAdapter:
             config.model_dir,
             confidence_threshold=max(0.35, config.detector_floor_score),
             max_threads=config.max_threads,
+            det_size=getattr(config, "det_size", 1024),
         )
     return YuNetSFaceAdapter(
         config.model_dir,

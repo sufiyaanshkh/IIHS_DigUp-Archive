@@ -296,6 +296,26 @@ class FacesAutoPipelineTests(unittest.TestCase):
         self.assertFalse((model_dir / "genderage.onnx").exists())
         self.assertFalse((self.tmp / "escape.onnx").exists())
 
+    def test_select_ort_providers_prefers_cuda_then_coreml_then_cpu(self) -> None:
+        from app.faces.adapter import _select_ort_providers
+
+        self.assertEqual(
+            _select_ort_providers(["CUDAExecutionProvider", "CPUExecutionProvider"]),
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            _select_ort_providers(["CoreMLExecutionProvider", "CPUExecutionProvider"]),
+            ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            _select_ort_providers(["CPUExecutionProvider"]),
+            ["CPUExecutionProvider"],
+        )
+        self.assertEqual(
+            _select_ort_providers(["CUDAExecutionProvider", "CPUExecutionProvider"], override="cpu"),
+            ["CPUExecutionProvider"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

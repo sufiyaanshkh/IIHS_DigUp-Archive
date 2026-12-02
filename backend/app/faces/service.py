@@ -884,6 +884,7 @@ class FaceService:
                     self.config.duplicate_warning_similarity
                 ),
                 "IIHS_FACES_MODEL": self.config.model_profile,
+                "IIHS_FACES_DET_SIZE": str(self.config.det_size),
                 "IIHS_FACES_AUTO_ACCEPT_MARGIN": str(self.config.auto_accept_margin),
                 "IIHS_FACES_SCAN_VIDEOS": "true" if self.config.scan_videos else "false",
             })
@@ -893,6 +894,8 @@ class FaceService:
                 environment["IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS"] = os.environ[
                     "IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS"
                 ]
+            if "IIHS_FACES_ORT_PROVIDERS" in os.environ:
+                environment["IIHS_FACES_ORT_PROVIDERS"] = os.environ["IIHS_FACES_ORT_PROVIDERS"]
             try:
                 self._scan_process = subprocess.Popen(
                     args,

@@ -38,6 +38,7 @@ class FacesConfig:
     auto_accept_threshold: float | None = None
     auto_accept_margin: float = 0.08
     scan_videos: bool = True
+    det_size: int = 1024
 
     @classmethod
     def from_env(cls) -> FacesConfig:
@@ -94,6 +95,7 @@ class FacesConfig:
         if raw_scan_videos not in _TRUE_VALUES | _FALSE_VALUES:
             raise ValueError("IIHS_FACES_SCAN_VIDEOS must be a boolean")
         scan_videos = raw_scan_videos in _TRUE_VALUES
+        det_size = _env_int("IIHS_FACES_DET_SIZE", 1024, minimum=320, maximum=1280)
         data_dir = Path(os.getenv("IIHS_FACES_DIR", str(PROJECT_ROOT / "var" / "faces"))).expanduser()
         return cls(
             data_dir=data_dir.resolve(),
@@ -112,6 +114,7 @@ class FacesConfig:
             auto_accept_threshold=auto_accept_threshold,
             auto_accept_margin=auto_accept_margin,
             scan_videos=scan_videos,
+            det_size=det_size,
         )
 
 
