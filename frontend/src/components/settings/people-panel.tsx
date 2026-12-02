@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { Button } from "@/components/ui/button";
 import { FaceApiError, buildEnrollmentEdits, canApplyEnrollment, facesApi, type EnrollmentEdit, type EnrollmentJob, type FaceAuditEvent, type FaceConsentState, type FacePerson, type FacePersonUpdate, type FacePersonStatus, type FaceRetentionPolicy, type FaceScanStatus } from "@/lib/faces-api";
@@ -102,6 +102,14 @@ export function PeoplePanel({
   const [autoEnrollDirect, setAutoEnrollDirect] = useState(true);
   const [autoAppliedJobId, setAutoAppliedJobId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refreshPeople = useCallback(async () => {
     const [nextPeople, configuredNotice, nextScanStatus] = await Promise.all([
@@ -214,20 +222,23 @@ export function PeoplePanel({
                 setBusy(true);
                 facesApi.apply(updated.id, directEdits)
                   .then((applyResult) => {
-                    if (!active) return;
+                    if (!mountedRef.current) return;
                     setJob((prev) => prev ? { ...prev, state: "applied", apply_result: applyResult } : prev);
                     setNotice("Employees enrolled automatically and media face recognition started.");
                     return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
-                      if (!active) return;
+                      if (!mountedRef.current) return;
                       setPeople(list);
+                      setPersonDrafts(Object.fromEntries(list.map((person) => [person.id, personDraft(person)])));
                       setScanStatus(scan);
                     });
                   })
                   .catch((reason: unknown) => {
-                    if (active) setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
+                    if (mountedRef.current) {
+                      setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
+                    }
                   })
                   .finally(() => {
-                    if (active) setBusy(false);
+                    if (mountedRef.current) setBusy(false);
                   });
               }
             }

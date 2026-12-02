@@ -97,6 +97,18 @@ class AutoIndexingTests(unittest.TestCase):
             started_again = asyncio.run(maybe_start_auto_indexing(digup))
             self.assertFalse(started_again)
 
+    def test_watcher_ignores_ds_store_and_temp_files_without_false_reindexing(self) -> None:
+        trigger = AsyncMock()
+        watcher = FolderWatcher(lambda: self._settings(), trigger)
+        asyncio.run(watcher.poll_once())
+
+        # Writing .DS_Store and .tmp bumps directory mtime on macOS, but must NOT trigger indexing
+        (self.root / ".DS_Store").write_bytes(b"finder-metadata")
+        (self.root / "cache.sqlite-wal").write_bytes(b"wal")
+        (self.root / "download.tmp").write_bytes(b"partial")
+        self.assertFalse(asyncio.run(watcher.poll_once()))
+        trigger.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
