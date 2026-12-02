@@ -1147,8 +1147,26 @@ class FaceService:
             raise EnrollmentUnavailable("Configured source roots cannot be verified")
         try:
             engine = self.settings_service.engine_settings()
-            source_roots = [self._verified_source_path(path) for path in engine.roots]
-            exclusions = [self._verified_source_path(path) for path in engine.excluded_folders]
+            source_roots: list[Path] = []
+            first_error: Exception | None = None
+            for path in engine.roots:
+                if path.is_symlink():
+                    raise OSError("Configured source identity cannot be verified")
+                try:
+                    source_roots.append(self._verified_source_path(path))
+                except OSError as exc:
+                    if first_error is None:
+                        first_error = exc
+            if engine.roots and not source_roots and first_error is not None:
+                raise first_error
+            exclusions: list[Path] = []
+            for path in engine.excluded_folders:
+                if path.is_symlink():
+                    raise OSError("Configured exclusion identity cannot be verified")
+                try:
+                    exclusions.append(self._verified_source_path(path))
+                except OSError:
+                    continue
         except (OSError, RuntimeError, ValueError) as exc:
             raise EnrollmentUnavailable(
                 "A configured source or exclusion is unavailable; enrollment is paused"

@@ -205,6 +205,35 @@ class FacesAutoPipelineTests(unittest.TestCase):
         sync_cb.assert_awaited_once()
         reconnect_cb.assert_awaited_once()
 
+    def test_enrollment_source_separation_skips_disconnected_drive_when_another_is_online(self) -> None:
+        online = self.tmp / "online_archive"
+        online.mkdir()
+        disconnected = self.tmp / "unplugged_archive"
+        enrollment = self.tmp / "enroll_people"
+        enrollment.mkdir()
+
+        class _StubSettings:
+            def engine_settings(self_inner):
+                return EngineSettings(
+                    executable=self.tmp / "digup",
+                    index_dir=self.tmp / "index",
+                    model_dir=self.tmp / "models",
+                    roots=(online, disconnected),
+                )
+
+        config = FacesConfig(
+            data_dir=self.tmp / "faces-sep",
+            model_dir=self.tmp / "models-sep",
+            encryption_key=b"k" * 32,
+        )
+        service = FaceService(config=config, settings_service=_StubSettings())
+        result = service._validate_source_separation(
+            enrollment.resolve(),
+            volume_path=self.tmp.resolve(),
+            label="tmp",
+        )
+        self.assertIsNone(result)
+
 
 if __name__ == "__main__":
     unittest.main()
