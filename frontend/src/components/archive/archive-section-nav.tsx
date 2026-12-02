@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Archive, ClipboardCheck, Search, Users } from "lucide-react";
+import { UploadButtonAndDialog } from "@/components/archive/upload-dialog";
 
 export function ArchiveSectionNav({
   active,
@@ -22,5 +23,6 @@ export function ArchiveSectionNav({
       <Icon aria-hidden="true" className="size-4" strokeWidth={1.8} />{label}
       {active === key ? <span className="absolute inset-x-3 bottom-0 h-0.5 rounded-full bg-brick" /> : null}
     </Link>)}
+    <UploadButtonAndDialog />
   </nav>;
 }

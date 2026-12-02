@@ -79,4 +79,36 @@ export const archiveApi = {
     { method: "POST" },
     true,
   ),
+  uploadFile: ({
+    folder,
+    relativePath,
+    file,
+    triggerIndex = false,
+  }: {
+    folder: string;
+    relativePath: string;
+    file: File;
+    triggerIndex?: boolean;
+  }) => {
+    const params = new URLSearchParams({
+      relative_path: relativePath,
+      folder,
+      trigger_index: triggerIndex ? "true" : "false",
+    });
+    return request<{
+      uploaded: boolean;
+      target_folder: string;
+      filename: string;
+      size: number;
+      indexing_triggered: boolean;
+    }>(
+      `/api/archive/upload?${params.toString()}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": file.type || "application/octet-stream" },
+        body: file,
+      },
+      true,
+    );
+  },
 };

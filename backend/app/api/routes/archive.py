@@ -5,16 +5,18 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import shutil
 import stat
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, time, timedelta, timezone
 from collections import Counter
 from contextlib import closing
 from urllib.parse import quote
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore
 from typing import BinaryIO
 
@@ -1199,3 +1201,137 @@ def _preview_response(path: Path, *, etag: str | None = None) -> FileResponse:
     if etag:
         headers["ETag"] = etag
     return FileResponse(path, media_type="image/jpeg", headers=headers)
+
+
+_UPLOAD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per uploaded file
+_BLOCKED_UPLOAD_EXTENSIONS = {
+    "exe", "bat", "cmd", "com", "msi", "ps1", "psm1", "sh", "bash", "zsh",
+    "dll", "so", "dylib", "vbs", "vbe", "js", "jse", "wsf", "scr", "pif",
+    "app", "dmg", "pkg", "deb", "rpm",
+}
+_SAFE_FOLDER_RE = re.compile(r"[^A-Za-z0-9 _.-]+")
+
+
+def _sanitize_upload_folder(raw: str) -> str:
+    cleaned = _SAFE_FOLDER_RE.sub("_", raw.strip()).strip(" ._-")
+    if not cleaned or cleaned in {".", ".."}:
+        return datetime.now(timezone.utc).strftime("Upload_%Y-%m-%d")
+    return cleaned[:80]
+
+
+def _sanitize_upload_relative_path(raw: str) -> PurePosixPath:
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise HTTPException(status_code=422, detail="Invalid upload file path")
+    candidate = PurePosixPath(raw)
+    if candidate.is_absolute() or not candidate.parts:
+        raise HTTPException(status_code=422, detail="Invalid upload file path")
+    safe_parts: list[str] = []
+    for part in candidate.parts:
+        if part in {"", ".", ".."} or part.startswith("."):
+            raise HTTPException(status_code=422, detail="Hidden or parent-traversal paths are not allowed")
+        safe_parts.append(part)
+    return PurePosixPath(*safe_parts)
+
+
+def _pick_upload_archive_root(adapter) -> Path:
+    configured_override = os.getenv("IIHS_UPLOAD_ROOT", "").strip()
+    if configured_override:
+        override_path = Path(configured_override).expanduser()
+        if not override_path.is_symlink() and override_path.is_dir():
+            return override_path.resolve(strict=True)
+    for root in adapter.settings.roots:
+        if root.is_symlink():
+            continue
+        try:
+            resolved = root.resolve(strict=True)
+            if resolved.is_dir():
+                return resolved
+        except OSError:
+            continue
+    raise HTTPException(status_code=503, detail="No online archive folder is configured for uploads")
+
+
+@router.post("/archive/upload")
+async def upload_archive_file(
+    request: Request,
+    relative_path: str = Query(..., min_length=1, max_length=500),
+    folder: str = Query(default="", max_length=120),
+    trigger_index: bool = Query(default=False),
+    session: AuthenticatedSession = Depends(
+        require_roles("SUPER_ADMIN", "ADMIN", "ARCHIVE_OPERATOR", "REVIEWER", "EMPLOYEE")
+    ),
+    _csrf: None = Depends(require_csrf),
+):
+    from app.indexing.watcher import maybe_start_auto_indexing
+
+    if not check_rate_limit(
+        request.state.auth_db,
+        "archive_upload",
+        session.session_id,
+        limit=300,
+        window_seconds=60,
+    ):
+        raise HTTPException(status_code=429, detail="Too many uploads; please wait a moment")
+
+    rel = _sanitize_upload_relative_path(relative_path)
+    ext = rel.suffix.casefold().lstrip(".")
+    adapter = _adapter(request)
+    excluded_exts = {item.casefold().lstrip(".") for item in adapter.settings.excluded_extensions}
+    if ext in _BLOCKED_UPLOAD_EXTENSIONS or ext in excluded_exts:
+        raise HTTPException(status_code=422, detail="This file type is not allowed for archive upload")
+
+    archive_root = _pick_upload_archive_root(adapter)
+    safe_folder = _sanitize_upload_folder(folder)
+    uploads_root = (archive_root / "Uploads" / safe_folder).resolve()
+    try:
+        uploads_root.relative_to(archive_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid upload destination") from exc
+
+    target_path = (uploads_root / Path(*rel.parts)).resolve()
+    try:
+        target_path.relative_to(uploads_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid upload file path") from exc
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.exists():
+        stem, suffix = target_path.stem, target_path.suffix
+        counter = 1
+        while (target_path.parent / f"{stem}_{counter}{suffix}").exists() and counter < 10_000:
+            counter += 1
+        target_path = target_path.parent / f"{stem}_{counter}{suffix}"
+
+    fd, temp_name = tempfile.mkstemp(prefix=".iihs-upload-", dir=target_path.parent)
+    temp_path = Path(temp_name)
+    total_bytes = 0
+    try:
+        with os.fdopen(fd, "wb") as output:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > _UPLOAD_MAX_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded file exceeds the 2 GB limit")
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if total_bytes == 0:
+            temp_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail="Uploaded file is empty")
+        os.replace(temp_path, target_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+    audit_action(request, session, "archive.upload")
+    indexing_triggered = False
+    if trigger_index:
+        indexing_triggered = await maybe_start_auto_indexing(getattr(request.app.state, "digup", None))
+    return {
+        "uploaded": True,
+        "target_folder": f"Uploads/{safe_folder}",
+        "filename": target_path.name,
+        "size": total_bytes,
+        "indexing_triggered": indexing_triggered,
+    }

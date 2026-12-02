@@ -1,0 +1,224 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { FolderUp, Upload, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { archiveApi } from "@/lib/archive-api";
+
+type SelectedUpload = {
+  file: File;
+  relativePath: string;
+};
+
+function defaultFolderName(): string {
+  return `Upload_${new Date().toISOString().slice(0, 10)}`;
+}
+
+export function UploadButtonAndDialog() {
+  const [open, setOpen] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [files, setFiles] = useState<SelectedUpload[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState({ done: 0, total: 0, skipped: 0 });
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const filesInputRef = useRef<HTMLInputElement>(null);
+
+  function collectFiles(fileList: FileList | null, fromFolder: boolean) {
+    if (!fileList || fileList.length === 0) return;
+    const next: SelectedUpload[] = [];
+    let inferredFolder = "";
+    for (const file of Array.from(fileList)) {
+      if (file.name.startsWith(".")) continue;
+      const rawRel = fromFolder && file.webkitRelativePath ? file.webkitRelativePath : file.name;
+      const parts = rawRel.split("/").filter((part) => part && part !== "." && part !== "..");
+      if (!parts.length || parts.some((part) => part.startsWith("."))) continue;
+      if (fromFolder && parts.length > 1) {
+        if (!inferredFolder) inferredFolder = parts[0];
+        next.push({ file, relativePath: parts.slice(1).join("/") });
+      } else {
+        next.push({ file, relativePath: parts.join("/") });
+      }
+    }
+    setFiles(next);
+    if (inferredFolder && !folderName.trim()) {
+      setFolderName(inferredFolder);
+    }
+    setError(null);
+    setNotice(null);
+  }
+
+  async function startUpload() {
+    if (!files.length || uploading) return;
+    setUploading(true);
+    setError(null);
+    setNotice(null);
+    const targetFolder = folderName.trim() || defaultFolderName();
+    let uploadedCount = 0;
+    let skippedCount = 0;
+    let finalFolder = `Uploads/${targetFolder}`;
+    setProgress({ done: 0, total: files.length, skipped: 0 });
+
+    for (let i = 0; i < files.length; i += 1) {
+      const item = files[i];
+      const isLast = i === files.length - 1;
+      try {
+        const res = await archiveApi.uploadFile({
+          folder: targetFolder,
+          relativePath: item.relativePath,
+          file: item.file,
+          triggerIndex: isLast,
+        });
+        uploadedCount += 1;
+        finalFolder = res.target_folder;
+      } catch {
+        skippedCount += 1;
+      }
+      setProgress({ done: i + 1, total: files.length, skipped: skippedCount });
+    }
+
+    setUploading(false);
+    if (uploadedCount > 0) {
+      setFiles([]);
+      setNotice(
+        `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}${skippedCount ? ` (${skippedCount} skipped)` : ""}. Indexing and face recognition will run automatically.`,
+      );
+    } else {
+      setError("No files could be uploaded. Check that an archive folder is online and file types are supported.");
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          setOpen(true);
+          setError(null);
+          setNotice(null);
+        }}
+        className="ml-auto my-1.5 inline-flex items-center gap-1.5 rounded-md border border-brick/30 bg-warm-sand/70 px-3 text-xs font-medium text-brick transition-colors hover:bg-warm-sand focus-visible:outline-2 focus-visible:outline-brick"
+      >
+        <Upload aria-hidden="true" className="size-3.5" strokeWidth={2} />
+        <span>Upload folder / files</span>
+      </button>
+
+      {open ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Upload folder or files to the archive"
+          className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-rule-grey/60 bg-white p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-rule-grey/35 pb-3">
+              <div>
+                <h2 className="text-sm font-semibold text-ink">Upload to IIHS Media Archive</h2>
+                <p className="mt-0.5 text-xs text-ink/60">
+                  Select a folder or files from your device. Uploaded media is saved to the archive and indexed automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close upload dialog"
+                disabled={uploading}
+                onClick={() => setOpen(false)}
+                className="grid size-8 place-items-center rounded-md text-ink/60 hover:bg-sand-light hover:text-ink disabled:opacity-40"
+              >
+                <X aria-hidden="true" className="size-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              {error ? <p role="alert" className="rounded-md border border-brick/25 bg-[#fff6f3] px-3 py-2 text-xs text-brick">{error}</p> : null}
+              {notice ? <p role="status" className="rounded-md border border-emerald-700/20 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">{notice}</p> : null}
+
+              <label className="block text-xs font-medium text-ink/75">
+                Folder / Event name
+                <input
+                  type="text"
+                  value={folderName}
+                  disabled={uploading}
+                  onChange={(event) => setFolderName(event.target.value)}
+                  placeholder="e.g. Urban Arc 2026"
+                  className="mt-1 h-9 w-full rounded-md border border-rule-grey/55 px-2.5 text-sm text-ink outline-none focus:border-brick/70"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  // @ts-expect-error webkitdirectory is supported by Chrome, Safari, and Edge for folder uploads
+                  webkitdirectory=""
+                  directory=""
+                  className="hidden"
+                  onChange={(event) => collectFiles(event.target.files, true)}
+                />
+                <input
+                  ref={filesInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => collectFiles(event.target.files, false)}
+                />
+                <Button
+                  type="button"
+                  size="small"
+                  variant="outline"
+                  disabled={uploading}
+                  onClick={() => folderInputRef.current?.click()}
+                >
+                  <FolderUp aria-hidden="true" className="mr-1.5 size-3.5" />
+                  Choose folder
+                </Button>
+                <Button
+                  type="button"
+                  size="small"
+                  variant="outline"
+                  disabled={uploading}
+                  onClick={() => filesInputRef.current?.click()}
+                >
+                  <Upload aria-hidden="true" className="mr-1.5 size-3.5" />
+                  Choose files
+                </Button>
+                {files.length > 0 ? (
+                  <span className="text-xs text-ink/65">
+                    {files.length} {files.length === 1 ? "file" : "files"} ready
+                  </span>
+                ) : null}
+              </div>
+
+              {uploading ? (
+                <div aria-live="polite">
+                  <div className="h-2 overflow-hidden rounded-full bg-sand-light">
+                    <div
+                      className="h-full bg-brick transition-[width]"
+                      style={{
+                        width: progress.total ? `${Math.min(100, Math.round((100 * progress.done) / progress.total))}%` : "10%",
+                      }}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs text-ink/65">
+                    Uploading {progress.done} of {progress.total} files…
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="flex items-center justify-end gap-2 border-t border-rule-grey/35 pt-3">
+                <Button type="button" variant="outline" size="small" disabled={uploading} onClick={() => setOpen(false)}>
+                  Close
+                </Button>
+                <Button type="button" size="small" disabled={uploading || files.length === 0} onClick={() => void startUpload()}>
+                  {uploading ? "Uploading…" : `Upload ${files.length || ""} ${files.length === 1 ? "file" : "files"}`}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
