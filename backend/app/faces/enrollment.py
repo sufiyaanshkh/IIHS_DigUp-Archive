@@ -341,7 +341,18 @@ def _filter_enrollment_detections(detections, config: FacesConfig):
         if min(max(0.0, float(face.bbox[2])), max(0.0, float(face.bbox[3]))) >= config.min_face_size
         or (max_area > 0.0 and area >= 0.15 * max_area)
     )
-    return primary if primary else strong
+    selected = primary if primary else strong
+    if len(selected) > 1:
+        ranked = sorted(
+            selected,
+            key=lambda f: max(0.0, float(f.bbox[2])) * max(0.0, float(f.bbox[3])),
+            reverse=True,
+        )
+        largest_area = max(0.0, float(ranked[0].bbox[2])) * max(0.0, float(ranked[0].bbox[3]))
+        second_area = max(0.0, float(ranked[1].bbox[2])) * max(0.0, float(ranked[1].bbox[3]))
+        if second_area > 0.0 and largest_area >= 4.0 * second_area:
+            return (ranked[0],)
+    return selected
 
 
 def prepare_enrollment(
@@ -366,6 +377,7 @@ def prepare_enrollment(
 
     mappings = _load_csv(root)
     folders: list[tuple[str, Path, list[os.DirEntry]]] = []
+    folder_index_by_key: dict[str, int] = {}
     for entry in entries:
         if entry.name.startswith(".") or entry.name.casefold() == "people.csv" or entry.is_symlink():
             continue
@@ -388,7 +400,25 @@ def prepare_enrollment(
                         photos.sort(key=lambda child: child.name.casefold())
                 except OSError as exc:
                     raise EnrollmentError("A person folder cannot be listed") from exc
-                folders.append((entry.name, folder_path, photos))
+                key = entry.name.casefold()
+                if key in folder_index_by_key:
+                    folders[folder_index_by_key[key]][2].extend(photos)
+                else:
+                    folder_index_by_key[key] = len(folders)
+                    folders.append((entry.name, folder_path, photos))
+            elif (
+                entry.is_file(follow_symlinks=False)
+                and Path(entry.name).suffix.casefold() in _IMAGE_EXTENSIONS
+            ):
+                stem = Path(entry.name).stem.strip()
+                if not stem:
+                    continue
+                key = stem.casefold()
+                if key in folder_index_by_key:
+                    folders[folder_index_by_key[key]][2].append(entry)
+                else:
+                    folder_index_by_key[key] = len(folders)
+                    folders.append((stem, root, [entry]))
         except OSError as exc:
             raise EnrollmentError("An enrollment folder entry could not be inspected") from exc
     if len(folders) > _MAX_PEOPLE:
@@ -471,7 +501,7 @@ def prepare_enrollment(
             if cancelled is not None and cancelled.is_set():
                 raise EnrollmentError("Enrollment preview was stopped")
             photo_path = Path(entry.path)
-            relative_path = f"{folder_name}/{entry.name}"
+            relative_path = entry.name if photo_path.parent == root else f"{folder_name}/{entry.name}"
             photo_result = {
                 "id": "",
                 "relative_path": relative_path,

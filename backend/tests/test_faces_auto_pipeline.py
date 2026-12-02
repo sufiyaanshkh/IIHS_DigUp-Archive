@@ -332,6 +332,41 @@ class FacesAutoPipelineTests(unittest.TestCase):
         self.assertEqual(_match_person((0.0, 0.0, 0.0), refs, default_minimum=0.40)[0], None)
         self.assertEqual(_match_person((1.0, 0.0, 0.0), [], default_minimum=0.40), (None, -1.0, -1.0))
 
+    def test_enrollment_accepts_flat_named_photos_and_dominant_portrait_face(self) -> None:
+        from PIL import Image
+        from app.faces.adapter import FakeAdapter
+        from app.faces.enrollment import prepare_enrollment
+
+        enroll_dir = self.tmp / "flat_enroll"
+        enroll_dir.mkdir()
+        img = Image.new("RGB", (400, 400), color=(120, 130, 140))
+        img.save(enroll_dir / "Priya Nair.jpg")
+
+        face = DetectedFace(
+            bbox=(80.0, 80.0, 220.0, 220.0),
+            landmarks=(140.0, 150.0, 220.0, 150.0, 180.0, 190.0, 150.0, 230.0, 210.0, 230.0),
+            score=0.95,
+        )
+        bg_face = DetectedFace(
+            bbox=(10.0, 10.0, 90.0, 90.0),
+            landmarks=(30.0, 35.0, 70.0, 35.0, 50.0, 55.0, 35.0, 75.0, 65.0, 75.0),
+            score=0.88,
+        )
+        config = FacesConfig(
+            data_dir=self.tmp / "faces_flat",
+            model_dir=self.tmp / "models_flat",
+            encryption_key=b"k" * 32,
+            min_sharpness=0.0,
+        )
+        prepared = prepare_enrollment(
+            enroll_dir,
+            root_identity="flat-root",
+            config=config,
+            adapter=FakeAdapter((face, bg_face), (1.0, 0.0, 0.0)),
+        )
+        self.assertEqual([p["display_name"] for p in prepared.people], ["Priya Nair"])
+        self.assertEqual(prepared.people[0]["usable_photos"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
