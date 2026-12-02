@@ -44,6 +44,16 @@ class HybridPeopleQueryParserTests(unittest.TestCase):
         self.assertEqual(parsed.people_ids, ())
         self.assertEqual(parsed.scene_query, "program schedule on campus")
 
+    def test_matches_unique_first_name_and_underscore_separator(self) -> None:
+        parsed = parse_hybrid_people_query("Priya _ conference", self.people)
+        self.assertEqual(parsed.people_ids, ("p4",))
+        self.assertEqual(parsed.matched_names, ("Priya Nair",))
+        self.assertEqual(parsed.scene_query, "conference")
+
+        parsed_tight = parse_hybrid_people_query("Priya_stage", self.people)
+        self.assertEqual(parsed_tight.people_ids, ("p4",))
+        self.assertEqual(parsed_tight.scene_query, "stage")
+
 
 if __name__ == "__main__":
     unittest.main()

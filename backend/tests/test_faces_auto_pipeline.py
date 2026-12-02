@@ -10,7 +10,7 @@ from app.core.engine_config import EngineSettings
 from app.faces.adapter import DetectedFace
 from app.faces.config import FacesConfig
 from app.faces.db import initialize as init_db
-from app.faces.enrollment import _filter_enrollment_detections
+from app.faces.enrollment import _IMAGE_EXTENSIONS, _MAX_PHOTO_BYTES, _filter_enrollment_detections
 from app.faces.enrollment_watcher import EnrollmentWatcher
 from app.faces.scanner import ScanSafetyError, _canonical_root_pairs, _write_scan_state
 from app.faces.search import verified_search_roots
@@ -233,6 +233,11 @@ class FacesAutoPipelineTests(unittest.TestCase):
             label="tmp",
         )
         self.assertIsNone(result)
+
+    def test_enrollment_supports_raw_and_large_hd_portraits(self) -> None:
+        for ext in (".cr2", ".cr3", ".nef", ".arw", ".dng", ".tif", ".tiff"):
+            self.assertIn(ext, _IMAGE_EXTENSIONS)
+        self.assertGreaterEqual(_MAX_PHOTO_BYTES, 150 * 1024 * 1024)
 
 
 if __name__ == "__main__":

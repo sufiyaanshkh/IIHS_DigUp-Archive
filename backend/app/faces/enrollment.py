@@ -6,7 +6,10 @@ import io
 import math
 import os
 import re
+import shutil
 import stat
+import subprocess
+import tempfile
 import threading
 import unicodedata
 import uuid
@@ -19,10 +22,15 @@ from app.faces.config import FacesConfig
 from app.faces.crypto import FaceCrypto
 
 
-_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+_RAW_IMAGE_EXTENSIONS = {
+    ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".psd",
+}
+_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".tif", ".tiff",
+} | _RAW_IMAGE_EXTENSIONS
 _MAX_PEOPLE = max(1, min(20000, int(os.getenv("IIHS_FACES_MAX_PEOPLE", "5000"))))
 _MAX_PHOTOS_PER_PERSON = 10
-_MAX_PHOTO_BYTES = 80 * 1024 * 1024
+_MAX_PHOTO_BYTES = 150 * 1024 * 1024
 _MAX_CSV_BYTES = 1024 * 1024
 _MAX_IMAGE_PIXELS = 100_000_000
 _MAX_DIRECTORY_ENTRIES = 10_000
@@ -162,11 +170,47 @@ def _open_image(data: bytes):
         raise EnrollmentError("Image could not be decoded") from exc
 
 
+def _decode_raw_if_needed(photo_path: Path, raw_bytes: bytes) -> bytes:
+    if photo_path.suffix.casefold() not in _RAW_IMAGE_EXTENSIONS:
+        return raw_bytes
+    sips = shutil.which("sips")
+    if sips is None:
+        return raw_bytes
+    with tempfile.TemporaryDirectory(prefix="digup-enroll-raw-") as directory:
+        converted = Path(directory) / "converted.jpg"
+        try:
+            result = subprocess.run(
+                [sips, "-s", "format", "jpeg", "-Z", "2048", str(photo_path), "--out", str(converted)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise EnrollmentError("RAW image could not be decoded") from exc
+        if result.returncode == 0 and converted.is_file():
+            return _read_stable_file(converted, limit=_MAX_PHOTO_BYTES)
+    return raw_bytes
+
+
 def _sharpness(bgr) -> float:
     import cv2
 
     try:
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        height, width = bgr.shape[:2]
+        # Normalize large HD/RAW face crops to max 256px so crisp studio portraits
+        # are not falsely flagged as blurry due to smooth high-resolution gradients.
+        max_dim = max(height, width)
+        sample = bgr
+        if max_dim > 256:
+            scale = 256.0 / float(max_dim)
+            sample = cv2.resize(
+                bgr,
+                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
         return float(cv2.Laplacian(gray, cv2.CV_64F).var())
     except cv2.error as exc:
         raise EnrollmentError("Image sharpness could not be measured") from exc
@@ -415,7 +459,8 @@ def prepare_enrollment(
             try:
                 raw = _read_stable_file(photo_path, limit=_MAX_PHOTO_BYTES)
                 digest = hashlib.sha256(raw).hexdigest()
-                rgb, image = _open_image(raw)
+                decoded_bytes = _decode_raw_if_needed(photo_path, raw)
+                rgb, image = _open_image(decoded_bytes)
                 sharpness = _sharpness(image)
                 detections = _filter_enrollment_detections(_detect(adapter, image), config)
                 photo_result["face_count"] = len(detections)
