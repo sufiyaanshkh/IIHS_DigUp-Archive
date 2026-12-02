@@ -1,7 +1,8 @@
 # Import a migration bundle created on macOS (scripts/export-migration.sh) into this Windows repo.
 param(
     [Parameter(Mandatory = $true)]
-    [string]$BundlePath
+    [string]$BundlePath,
+    [switch]$LocalOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,6 +38,18 @@ if (Test-Path $KeyFile) {
     }
     if (-not $Updated) {
         $Out += "IIHS_FACES_KEY=$KeyValue"
+    }
+    if ($LocalOnly) {
+        $Out = $Out | ForEach-Object {
+            if ($_ -match "^IIHS_ENV=") { "IIHS_ENV=development" }
+            elseif ($_ -match "^IIHS_PUBLIC_ORIGIN=") { "IIHS_PUBLIC_ORIGIN=http://localhost:3000" }
+            elseif ($_ -match "^IIHS_ALLOWED_ORIGINS=") { "IIHS_ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000" }
+            elseif ($_ -match "^IIHS_FACES_ENABLED=") { "IIHS_FACES_ENABLED=true" }
+            else { $_ }
+        }
+        if (-not ($Out -match "^IIHS_NATIVE_FOLDER_PICKER=")) {
+            $Out += "IIHS_NATIVE_FOLDER_PICKER=1"
+        }
     }
     Set-Content -Path $EnvFile -Value $Out -Encoding UTF8
 }
