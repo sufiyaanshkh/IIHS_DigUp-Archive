@@ -135,6 +135,46 @@ def create_router(service: FaceService) -> APIRouter:
         return {"people": service.list_identified_people()}
 
     @router.get(
+        "/directory",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
+    def people_directory(
+        request: Request,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> dict:
+        record_read(request, actor, "people.directory.viewed")
+        return {"people": service.list_people_directory()}
+
+    @router.get(
+        "/people/{person_id}/avatar",
+        dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
+    )
+    def person_avatar(
+        person_id: str,
+        request: Request,
+        actor: AuthenticatedSession = Depends(
+            require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
+        ),
+    ) -> Response:
+        record_read(request, actor, "people.avatar.viewed", details={"person_id": person_id})
+        try:
+            crop = service.get_person_avatar(person_id)
+        except FaceCryptoError as exc:
+            raise HTTPException(status_code=503, detail="Stored avatar could not be decrypted") from exc
+        if crop is None:
+            raise HTTPException(status_code=404, detail="Person avatar was not found")
+        return Response(
+            content=crop,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @router.get(
         "/scan",
         dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
     )

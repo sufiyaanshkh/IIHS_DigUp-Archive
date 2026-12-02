@@ -127,7 +127,11 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
           <SessionActions />
         </div>
       </header>
-      <ArchiveSectionNav active="all-archive" />
+      <ArchiveSectionNav
+        active="all-archive"
+        canPeople={["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role)}
+        canReview={["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role)}
+      />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <aside aria-label="Archive sources and folders" className="hidden w-56 shrink-0 flex-col overflow-auto border-r border-rule-grey/40 bg-sand-light/65 p-3 md:flex lg:w-64">

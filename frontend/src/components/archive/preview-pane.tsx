@@ -49,6 +49,7 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
   const [playbackError, setPlaybackError] = useState(false);
   const [expandedExcerpt, setExpandedExcerpt] = useState(false);
   const [faceBoxesVisible, setFaceBoxesVisible] = useState(false);
+  const [mediaSize, setMediaSize] = useState<{ w: number; h: number } | null>(null);
   const [page, setPage] = useState(() =>
     (result.segment === "page" || result.segment === "page_image") && result.loc != null && result.loc >= 1
       ? Math.floor(result.loc) : 1);
@@ -114,25 +115,55 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
           <video ref={videoRef} controls preload="metadata" aria-label={`Play ${result.name}`} className="h-full w-full object-contain"
             src={archiveApi.mediaStreamUrl(result.id)}
             onLoadedMetadata={(event) => {
+              if (event.currentTarget.videoWidth > 0 && event.currentTarget.videoHeight > 0) {
+                setMediaSize({ w: event.currentTarget.videoWidth, h: event.currentTarget.videoHeight });
+              }
               if (Number.isFinite(event.currentTarget.duration)) {
                 event.currentTarget.currentTime = Math.min(position, event.currentTarget.duration);
               }
             }}
             onError={() => setPlaybackError(true)} />
         ) : previewUrl && !previewError ? (
-          <Image key={previewUrl} src={previewUrl} alt={`Preview of ${result.name}`} fill sizes="(max-width: 1279px) 100vw, 512px" unoptimized onError={() => setPreviewError(true)} className="object-contain" />
+          <Image
+            key={previewUrl}
+            src={previewUrl}
+            alt={`Preview of ${result.name}`}
+            fill
+            sizes="(max-width: 1279px) 100vw, 512px"
+            unoptimized
+            onLoad={(event) => {
+              const img = event.currentTarget;
+              if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                setMediaSize({ w: img.naturalWidth, h: img.naturalHeight });
+              }
+            }}
+            onError={() => setPreviewError(true)}
+            className="object-contain"
+          />
         ) : (
           <div className="grid h-full place-items-center text-brick/70"><Icon aria-hidden="true" className="size-14" strokeWidth={1.2} /></div>
         )}
-        {faceBoxesVisible && facesAtPosition.length ? <svg aria-label="Recognized face locations" className="pointer-events-none absolute inset-0 size-full" viewBox="0 0 1 1" preserveAspectRatio="xMidYMid meet">
-          {facesAtPosition.map((face, index) => {
-            const [x, y, width, height] = face.bbox;
-            return <g key={`${face.person_id}-${face.frame_ms ?? "image"}-${index}`}>
-              <rect x={x} y={y} width={width} height={height} fill="none" stroke="#a33b2d" strokeWidth="0.004" />
-              <text x={x} y={Math.max(0.02, y - 0.008)} fill="white" stroke="#222" strokeWidth="0.0015" paintOrder="stroke" fontSize="0.02">{face.name}</text>
-            </g>;
-          })}
-        </svg> : null}
+        {faceBoxesVisible && facesAtPosition.length ? (() => {
+          const vw = mediaSize?.w ?? 1;
+          const vh = mediaSize?.h ?? 1;
+          const strokeW = mediaSize ? Math.max(2, Math.min(vw, vh) * 0.005) : 0.004;
+          const fontSize = mediaSize ? Math.max(12, Math.min(vw, vh) * 0.028) : 0.02;
+          const labelStroke = strokeW * 0.4;
+          const labelPad = fontSize * 0.35;
+          return <svg aria-label="Recognized face locations" className="pointer-events-none absolute inset-0 size-full" viewBox={`0 0 ${vw} ${vh}`} preserveAspectRatio="xMidYMid meet">
+            {facesAtPosition.map((face, index) => {
+              const [bx, by, bw, bh] = face.bbox;
+              const x = bx * vw;
+              const y = by * vh;
+              const width = bw * vw;
+              const height = bh * vh;
+              return <g key={`${face.person_id}-${face.frame_ms ?? "image"}-${index}`}>
+                <rect x={x} y={y} width={width} height={height} fill="none" stroke="#a33b2d" strokeWidth={strokeW} rx={strokeW} />
+                <text x={x} y={Math.max(fontSize + labelPad, y - labelPad)} fill="white" stroke="#222" strokeWidth={labelStroke} paintOrder="stroke" fontSize={fontSize} fontWeight="600">{face.name}</text>
+              </g>;
+            })}
+          </svg>;
+        })() : null}
         {!photography && (result.engine_kind === "pdf" || result.location) ? <span className="absolute bottom-3 left-3 rounded-full bg-ink/70 px-2.5 py-1 font-mono text-[11px] text-white">{result.engine_kind === "pdf" ? `p. ${page}` : result.location}</span> : null}
       </div>
       <div className="flex flex-1 flex-col px-5 pb-5 pt-4">

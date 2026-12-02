@@ -1861,6 +1861,52 @@ class FaceService:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_people_directory(self) -> list[dict]:
+        with connect(self.config) as connection:
+            rows = connection.execute(
+                "SELECT p.id, p.display_name, p.employee_id, "
+                "COUNT(DISTINCT CASE WHEN m.kind='image' THEN d.media_id END) AS image_count, "
+                "COUNT(DISTINCT CASE WHEN m.kind='video' THEN d.media_id END) AS video_count, "
+                "EXISTS("
+                "  SELECT 1 FROM enrollment_images ei "
+                "  WHERE ei.person_id = p.id AND ei.accepted = 1 AND ei.crop IS NOT NULL"
+                ") AS has_avatar "
+                "FROM people p "
+                "LEFT JOIN detections d ON d.person_id = p.id AND d.status IN ('auto','confirmed') "
+                "LEFT JOIN media_files m ON m.id = d.media_id AND m.status='done' "
+                "WHERE p.status='active' AND p.consent_state IN ('consented','lawful_basis') "
+                "GROUP BY p.id, p.display_name, p.employee_id "
+                "ORDER BY (image_count + video_count) DESC, p.display_name COLLATE NOCASE, p.id"
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "display_name": row["display_name"],
+                "employee_id": row["employee_id"],
+                "image_count": int(row["image_count"] or 0),
+                "video_count": int(row["video_count"] or 0),
+                "total_appearances": int(row["image_count"] or 0) + int(row["video_count"] or 0),
+                "has_avatar": bool(row["has_avatar"]),
+            }
+            for row in rows
+        ]
+
+    def get_person_avatar(self, person_id: str) -> bytes | None:
+        with connect(self.config) as connection:
+            row = connection.execute(
+                "SELECT ei.id, ei.crop FROM enrollment_images ei "
+                "JOIN people p ON p.id = ei.person_id "
+                "WHERE ei.person_id = ? AND ei.accepted = 1 AND ei.crop IS NOT NULL "
+                "AND p.status='active' AND p.consent_state IN ('consented','lawful_basis') "
+                "ORDER BY ei.created_at DESC LIMIT 1",
+                (person_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return FaceCrypto(self.config.encryption_key).decrypt(
+            row["crop"], associated_data=f"crop:{row['id']}".encode()
+        )
+
     def list_review_queue(self, *, limit: int, offset: int) -> tuple[list[dict], int]:
         with connect(self.config) as connection:
             total = connection.execute(

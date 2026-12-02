@@ -327,7 +327,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
           onPeopleChange={setPeople}
           onExcludedPeopleChange={setExcludePeople}
         />
-        <ArchiveSectionNav active="search" canReview={canReviewFaces} />
+        <ArchiveSectionNav active="search" canPeople={canReviewFaces} canReview={canReviewFaces} />
         {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 px-4 py-3 text-sm text-ink/70">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
         {faceControlsEnabled && (personFilters || identifiedPeople.length > 0) ? <PeopleFilters
           facets={personFilters && search.data?.people_facets?.length ? search.data.people_facets : identifiedPeople}
@@ -373,7 +373,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
               setCompactDetails(false);
               requestAnimationFrame(() => resultsRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus());
             }}>← Back to results</button>
-            <PreviewPane key={selectedResult.id} result={selectedResult} metadata={metadata.data} metadataLoading={metadata.isLoading} metadataError={metadataErrorText} imageMetadata={imageMetadata.data} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} faces={faceOverlay.data?.faces} faceOverlayEnabled={faceControlsEnabled && Boolean(personFilters)} faceOverlayLoading={faceOverlay.isLoading} faceOverlayError={faceOverlay.error instanceof Error ? faceOverlay.error.message : null} />
+            <PreviewPane key={selectedResult.id} result={selectedResult} metadata={metadata.data} metadataLoading={metadata.isLoading} metadataError={metadataErrorText} imageMetadata={imageMetadata.data} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} faces={faceOverlay.data?.faces} faceOverlayEnabled={faceControlsEnabled} faceOverlayLoading={faceOverlay.isLoading} faceOverlayError={faceOverlay.error instanceof Error ? faceOverlay.error.message : null} />
           </div> : null}
         </div>
         <StatusBar resultCount={allShownResults.length} query={typedQuery} engineReady={Boolean(engineReady)} backendUnavailable={health.isError || (health.isSuccess && !health.data.digup_cli_available)} indexedFiles={indexedFiles} searchError={searchError ?? countsError} />

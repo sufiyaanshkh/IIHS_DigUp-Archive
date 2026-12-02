@@ -1,16 +1,19 @@
 import Link from "next/link";
-import { Archive, ClipboardCheck, Search } from "lucide-react";
+import { Archive, ClipboardCheck, Search, Users } from "lucide-react";
 
 export function ArchiveSectionNav({
   active,
+  canPeople = false,
   canReview = false,
 }: {
-  active: "search" | "all-archive" | "review";
+  active: "search" | "all-archive" | "people" | "review";
+  canPeople?: boolean;
   canReview?: boolean;
 }) {
   const links = [
     { href: "/archive", label: "Search", icon: Search, key: "search" },
     { href: "/all-archive", label: "All Archive", icon: Archive, key: "all-archive" },
+    ...(canPeople || canReview ? [{ href: "/people", label: "People", icon: Users, key: "people" as const }] : []),
     ...(canReview ? [{ href: "/people/review", label: "People review", icon: ClipboardCheck, key: "review" as const }] : []),
   ];
   return <nav aria-label="Main sections" className="flex h-11 shrink-0 items-stretch gap-1 border-b border-rule-grey/45 bg-white px-4 sm:px-6">

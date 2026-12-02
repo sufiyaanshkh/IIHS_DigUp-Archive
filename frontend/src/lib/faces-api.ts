@@ -114,6 +114,16 @@ export type FaceAuditEvent = {
   created_at: string;
 };
 
+export type FaceDirectoryPerson = {
+  id: string;
+  display_name: string;
+  employee_id: string | null;
+  image_count: number;
+  video_count: number;
+  total_appearances: number;
+  has_avatar: boolean;
+};
+
 export type FaceReviewItem = {
   detection_id: string;
   media_id: string;
@@ -271,6 +281,10 @@ export const facesApi = {
   identifiedPeople: async () => (await request<{
     people: Array<{ id: string; name: string; count: number }>;
   }>("/api/faces/identified-people")).people,
+  directory: async () => (await request<{
+    people: FaceDirectoryPerson[];
+  }>("/api/faces/directory")).people,
+  personAvatarUrl: (personId: string) => `/api/faces/people/${encodeURIComponent(personId)}/avatar`,
   preview: (root_id: string, relative_path: string) => request<EnrollmentJob>(
     "/api/faces/enrollment/preview",
     json("POST", { root_id, relative_path }),

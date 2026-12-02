@@ -415,6 +415,51 @@ class FacesAutoPipelineTests(unittest.TestCase):
         asyncio.run(service.reset_face_data(actor_user_id="admin-1", request_id="req-2"))
         self.assertIsNone(service.get_watched_enrollment_root())
 
+    def test_people_directory_counts_images_videos_and_returns_avatar(self) -> None:
+        from app.faces.crypto import FaceCrypto
+        from app.faces.db import connect
+
+        config = FacesConfig(
+            data_dir=self.tmp / "faces_dir",
+            model_dir=self.tmp / "models_dir",
+            encryption_key=b"k" * 32,
+        )
+        init_db(config)
+        crypto = FaceCrypto(config.encryption_key)
+        crop_bytes = b"\xff\xd8\xff\xe0fake-jpeg"
+        enc_crop = crypto.encrypt(crop_bytes, associated_data=b"crop:img-1")
+        with connect(config) as conn:
+            conn.execute(
+                "INSERT INTO people(id,display_name,normalized_name,employee_id,status,consent_state,created_at) "
+                "VALUES('p1','Priya Nair','priya nair','EMP-42','active','lawful_basis','now')"
+            )
+            conn.execute(
+                "INSERT INTO enrollment_images(id,person_id,relative_path,sha256,quality,crop,model_id,accepted,created_at) "
+                "VALUES('img-1','p1','p1.jpg','abc','{}',?,'m1',1,'now')",
+                (enc_crop,),
+            )
+            conn.execute(
+                "INSERT INTO media_files(id,root_id,relative_path,size,mtime_ns,kind,pipeline_version,status) "
+                "VALUES('m-img','r1','a.jpg',100,1,'image','v1','done'),"
+                "('m-vid','r1','b.mp4',200,2,'video','v1','done')"
+            )
+            conn.execute(
+                "INSERT INTO detections(id,media_id,bbox,det_score,quality,person_id,match_score,status,model_id,created_at) "
+                "VALUES('d1','m-img','[0,0,1,1]',0.9,'{}','p1',0.8,'auto','m1','now'),"
+                "('d2','m-vid','[0,0,1,1]',0.9,'{}','p1',0.8,'confirmed','m1','now')"
+            )
+            conn.commit()
+
+        service = FaceService(config=config)
+        directory = service.list_people_directory()
+        self.assertEqual(len(directory), 1)
+        self.assertEqual(directory[0]["display_name"], "Priya Nair")
+        self.assertEqual(directory[0]["image_count"], 1)
+        self.assertEqual(directory[0]["video_count"], 1)
+        self.assertEqual(directory[0]["total_appearances"], 2)
+        self.assertTrue(directory[0]["has_avatar"])
+        self.assertEqual(service.get_person_avatar("p1"), crop_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
