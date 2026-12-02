@@ -15,7 +15,7 @@ On your MacBook (in the repo folder):
 This creates a private `iihs-migration-bundle.tar.gz` containing:
 - `var/auth.sqlite` (your Super Admin account, team users, roles, audit log)
 - `var/faces/faces.sqlite` + `var/.local_faces_key` (all enrolled IIHS employees & encrypted reference embeddings)
-- `var/faces/models/` (verified YuNet + SFace ONNX models)
+- `var/faces/models/` (verified InsightFace `buffalo_l` `det_10g.onnx` + `w600k_r50.onnx` ONNX models)
 
 Copy `iihs-migration-bundle.tar.gz` privately to the Windows PC (via USB/SSD or Tailscale Send). **Never commit it to git.**
 
@@ -42,6 +42,8 @@ Copy `iihs-migration-bundle.tar.gz` privately to the Windows PC (via USB/SSD or 
    cd backend
    python -m venv .venv
    .venv\Scripts\pip install -r requirements.txt
+   # Optional (strongly recommended on RTX 5080 for 20-40x faster face scanning):
+   .venv\Scripts\pip uninstall -y onnxruntime && .venv\Scripts\pip install onnxruntime-gpu
    cd ..\frontend
    npm ci
    npx next build --webpack
@@ -51,7 +53,7 @@ Copy `iihs-migration-bundle.tar.gz` privately to the Windows PC (via USB/SSD or 
    ```powershell
    powershell -ExecutionPolicy Bypass -File deploy\import-migration.ps1 -BundlePath "C:\path\to\iihs-migration-bundle.tar.gz"
    ```
-   *(If starting fresh without migrating, run `powershell -ExecutionPolicy Bypass -File deploy\init-env.ps1` and download face models via `backend\.venv\Scripts\python.exe -m app.faces.models download --directory var\faces\models`.)*
+   *(If starting fresh without migrating, run `powershell -ExecutionPolicy Bypass -File deploy\init-env.ps1` and download InsightFace `buffalo_l` models via `backend\.venv\Scripts\python.exe -m app.faces.models download --profile arcface_l --directory var\faces\models`.)*
 6. **Install & enable Tailscale Funnel:**
    - Install Tailscale on Windows, sign in, and enable **Funnel** in your Tailscale Admin Console ACLs.
    - Run `tailscale status` to get your permanent HTTPS hostname: `https://<pc-name>.<tailnet>.ts.net`.
