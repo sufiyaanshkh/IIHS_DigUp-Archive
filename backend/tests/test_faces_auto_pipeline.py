@@ -394,6 +394,27 @@ class FacesAutoPipelineTests(unittest.TestCase):
         with connect(config) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM people").fetchone()[0], 0)
 
+    def test_watched_enrollment_root_persists_across_clear_pending_and_clears_on_reset(self) -> None:
+        config = FacesConfig(
+            data_dir=self.tmp / "faces_watch",
+            model_dir=self.tmp / "models_watch",
+            encryption_key=b"k" * 32,
+        )
+        init_db(config)
+        service = FaceService(config=config)
+        service.database_path = config.data_dir / "faces.sqlite"
+        service._save_pending_enrollment(
+            root_id="r1",
+            relative_path="employees",
+            actor_user_id="admin-1",
+            root_path=self.employees_dir,
+        )
+        service._clear_pending_enrollment()
+        self.assertEqual(service.get_watched_enrollment_root(), self.employees_dir)
+
+        asyncio.run(service.reset_face_data(actor_user_id="admin-1", request_id="req-2"))
+        self.assertIsNone(service.get_watched_enrollment_root())
+
 
 if __name__ == "__main__":
     unittest.main()

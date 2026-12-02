@@ -203,43 +203,62 @@ export function PeoplePanel({
             );
             setDrafts((current) => Object.keys(current).length ? current : nextDrafts);
             if (autoEnrollDirect && autoAppliedJobId !== updated.id) {
-              const directEdits = updated.people
-                .filter((person) => !person.skipped && person.usable_photos > 0)
-                .map((person) => ({
-                  folder: person.folder,
-                  skip: false,
-                  status: "active" as FacePersonStatus,
-                  employee_id: person.employee_id,
-                  email: person.email,
-                  consent_state: "lawful_basis" as FaceConsentState,
-                  consent_at: new Date().toISOString(),
-                  notice_version: "internal-directory",
-                  consent_basis_note: "IIHS employee directory",
-                  exclude_photos: [],
-                }));
-              if (directEdits.length > 0) {
+              const existingNames = new Set(
+                people.map((existing) => existing.display_name.trim().toLocaleLowerCase()),
+              );
+              const conflicting = updated.people.filter(
+                (person) =>
+                  !person.skipped
+                  && person.usable_photos > 0
+                  && (
+                    person.issues.includes("name_collision_requires_employee_id")
+                    || existingNames.has(person.display_name.trim().toLocaleLowerCase())
+                  ),
+              );
+              if (conflicting.length > 0) {
                 setAutoAppliedJobId(updated.id);
-                setBusy(true);
-                facesApi.apply(updated.id, directEdits)
-                  .then((applyResult) => {
-                    if (!mountedRef.current) return;
-                    setJob((prev) => prev ? { ...prev, state: "applied", apply_result: applyResult } : prev);
-                    setNotice("Employees enrolled automatically and media face recognition started.");
-                    return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
+                setNotice(
+                  `${conflicting.length} ${conflicting.length === 1 ? "person has" : "people have"} a matching name already enrolled. Choose Merge, Rename, or Ignore below — all other people are ready to enroll.`,
+                );
+              } else {
+                const directEdits = updated.people
+                  .filter((person) => !person.skipped && person.usable_photos > 0)
+                  .map((person) => ({
+                    folder: person.folder,
+                    skip: false,
+                    status: "active" as FacePersonStatus,
+                    employee_id: person.employee_id,
+                    email: person.email,
+                    consent_state: "lawful_basis" as FaceConsentState,
+                    consent_at: new Date().toISOString(),
+                    notice_version: "internal-directory",
+                    consent_basis_note: "IIHS employee directory",
+                    exclude_photos: [],
+                  }));
+                if (directEdits.length > 0) {
+                  setAutoAppliedJobId(updated.id);
+                  setBusy(true);
+                  facesApi.apply(updated.id, directEdits)
+                    .then((applyResult) => {
                       if (!mountedRef.current) return;
-                      setPeople(list);
-                      setPersonDrafts(Object.fromEntries(list.map((person) => [person.id, personDraft(person)])));
-                      setScanStatus(scan);
+                      setJob((prev) => prev ? { ...prev, state: "applied", apply_result: applyResult } : prev);
+                      setNotice("Employees enrolled automatically and media face recognition started.");
+                      return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
+                        if (!mountedRef.current) return;
+                        setPeople(list);
+                        setPersonDrafts(Object.fromEntries(list.map((person) => [person.id, personDraft(person)])));
+                        setScanStatus(scan);
+                      });
+                    })
+                    .catch((reason: unknown) => {
+                      if (mountedRef.current) {
+                        setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
+                      }
+                    })
+                    .finally(() => {
+                      if (mountedRef.current) setBusy(false);
                     });
-                  })
-                  .catch((reason: unknown) => {
-                    if (mountedRef.current) {
-                      setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
-                    }
-                  })
-                  .finally(() => {
-                    if (mountedRef.current) setBusy(false);
-                  });
+                }
               }
             }
           }
@@ -252,7 +271,7 @@ export function PeoplePanel({
     const timer = window.setInterval(() => { void poll(); }, 500);
     void poll();
     return () => { active = false; window.clearInterval(timer); };
-  }, [activeJobId, activeJobState, autoEnrollDirect, autoAppliedJobId]);
+  }, [activeJobId, activeJobState, autoEnrollDirect, autoAppliedJobId, people]);
 
   const scanState = scanStatus?.state;
   useEffect(() => {
@@ -524,6 +543,19 @@ export function PeoplePanel({
 
   const selectedCount = job?.people.filter((person) =>
     !person.skipped && !drafts[person.folder]?.skip).length ?? 0;
+  const existingByName = new Map(
+    people.map((existing) => [existing.display_name.trim().toLocaleLowerCase(), existing]),
+  );
+  const nameConflicts = job?.state === "ready"
+    ? job.people.filter(
+      (person) =>
+        !person.skipped
+        && (
+          person.issues.includes("name_collision_requires_employee_id")
+          || existingByName.has(person.display_name.trim().toLocaleLowerCase())
+        ),
+    )
+    : [];
 
   return (
     <div className="space-y-5">
@@ -594,6 +626,67 @@ export function PeoplePanel({
 
           {job?.state === "ready" && <div className="space-y-4">
             {job.people.length === 0 && <p className="text-sm text-ink/55">No person folders were found.</p>}
+            {nameConflicts.length > 0 && <div className="space-y-3 rounded-md border border-amber-700/35 bg-amber-50/80 p-3 sm:p-4">
+              <div>
+                <p className="text-xs font-semibold text-amber-950">
+                  Same name already exists ({nameConflicts.length})
+                </p>
+                <p className="mt-0.5 text-[11px] text-amber-950/75">
+                  Choose whether to merge into the existing person, rename/add an employee ID, or ignore them and their photos. All other {Math.max(0, job.people.length - nameConflicts.length)} people have no conflicts and will enroll automatically when you click Enroll all.
+                </p>
+              </div>
+              <div className="space-y-2">
+                {nameConflicts.map((person) => {
+                  const existing = existingByName.get(person.display_name.trim().toLocaleLowerCase());
+                  const edit = drafts[person.folder] ?? initialDraft(person);
+                  const firstCrop = person.photos.find((p) => p.crop_id)?.crop_id;
+                  const mode = edit.skip ? "ignore" : edit.merge_into ? "merge" : "rename";
+                  return (
+                    <div key={person.id} className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-700/20 bg-white p-2.5">
+                      <div className="flex items-center gap-2.5">
+                        {firstCrop ? (
+                          <Image src={facesApi.cropUrl(firstCrop)} alt={person.display_name} width={40} height={40} unoptimized className="size-10 rounded object-cover" />
+                        ) : null}
+                        <div>
+                          <p className="text-xs font-semibold text-ink">{person.display_name}</p>
+                          <p className="text-[11px] text-ink/60">
+                            {existing ? `Matches enrolled "${existing.display_name}"` : "Duplicate name in this folder"} · {person.usable_photos} usable photo{person.usable_photos === 1 ? "" : "s"}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {existing ? (
+                          <Button
+                            type="button"
+                            size="small"
+                            variant={mode === "merge" ? "default" : "outline"}
+                            onClick={() => updateEnrollmentDraft(person.folder, { skip: false, merge_into: existing.id })}
+                          >
+                            Merge into existing
+                          </Button>
+                        ) : null}
+                        <Button
+                          type="button"
+                          size="small"
+                          variant={mode === "rename" ? "default" : "outline"}
+                          onClick={() => updateEnrollmentDraft(person.folder, { skip: false, merge_into: undefined })}
+                        >
+                          Keep separate (rename)
+                        </Button>
+                        <Button
+                          type="button"
+                          size="small"
+                          variant={mode === "ignore" ? "default" : "outline"}
+                          onClick={() => updateEnrollmentDraft(person.folder, { skip: true, merge_into: undefined })}
+                        >
+                          Ignore &amp; skip
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>}
             {job.people.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rule-grey/45 bg-sand-light/60 p-3 sm:p-4">
               <div>
                 <p className="text-xs font-semibold text-ink">Ready to enroll {job.people.length} people</p>

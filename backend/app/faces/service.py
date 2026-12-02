@@ -194,7 +194,99 @@ class FaceService:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                 (payload, _utc_now()),
             )
+            if root_path is not None:
+                connection.execute(
+                    "INSERT INTO pipeline_meta(key,value,updated_at) VALUES('watched_enrollment_root',?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (str(root_path), _utc_now()),
+                )
             connection.commit()
+
+    def get_watched_enrollment_root(self) -> Path | None:
+        if not self.is_enabled() or self.database_path is None:
+            return None
+        try:
+            with connect(self.config) as connection:
+                row = connection.execute(
+                    "SELECT value FROM pipeline_meta WHERE key='watched_enrollment_root'"
+                ).fetchone()
+            if row is None or not str(row["value"]).strip():
+                return None
+            return Path(str(row["value"]).strip())
+        except (OSError, sqlite3.Error):
+            return None
+
+    async def auto_enroll_watched_changes(self) -> None:
+        """Re-preview and auto-enroll non-conflicting people when watched enrollment folder changes."""
+        root_path = self.get_watched_enrollment_root()
+        if root_path is None or not root_path.is_dir() or not self.is_enabled():
+            return
+        if any(j.state in {"queued", "running"} for j in self._jobs.values()):
+            return
+        try:
+            adapter = await self._load_adapter()
+            prepared = await asyncio.to_thread(
+                prepare_enrollment,
+                root_path,
+                root_identity=self._directory_identity(root_path),
+                config=self.config,
+                adapter=adapter,
+            )
+            with connect(self.config) as connection:
+                existing_by_name = {
+                    row["normalized_name"]: row["id"]
+                    for row in connection.execute(
+                        "SELECT id, normalized_name FROM people WHERE status != 'opted_out'"
+                    ).fetchall()
+                }
+            direct_edits = []
+            for person in prepared.people:
+                if person["skipped"] or person["usable_photos"] <= 0:
+                    continue
+                if "name_collision_requires_employee_id" in person.get("issues", []):
+                    continue
+                norm = normalize_name(person["display_name"]).casefold()
+                edit = {
+                    "folder": person["folder"],
+                    "skip": False,
+                    "status": "active",
+                    "employee_id": person["employee_id"],
+                    "email": person["email"],
+                    "consent_state": "lawful_basis",
+                    "consent_at": _utc_now(),
+                    "notice_version": "internal-directory",
+                    "consent_basis_note": "IIHS employee directory",
+                    "exclude_photos": [],
+                }
+                if norm in existing_by_name:
+                    edit["merge_into"] = existing_by_name[norm]
+                direct_edits.append(edit)
+            if not direct_edits:
+                return
+            job_id = uuid.uuid4().hex
+            job = _EnrollmentJob(
+                id=job_id,
+                actor_user_id="system-watcher",
+                root_id="watched",
+                relative_path=root_path.name,
+                root_path=root_path,
+                root_identity=prepared.root_identity,
+                state="ready",
+                prepared=prepared,
+            )
+            async with self._job_lock:
+                self._jobs[job_id] = job
+            applied = await asyncio.to_thread(
+                self.apply_enrollment,
+                job_id=job_id,
+                actor_user_id="system-watcher",
+                request_id=None,
+                edits=direct_edits,
+            )
+            if applied.get("photos_stored", 0) > 0:
+                await self.start_scan(rescan_all=False)
+        except Exception:
+            log.debug("Watched enrollment auto-sync skipped", exc_info=True)
 
     def _clear_pending_enrollment(self) -> None:
         with connect(self.config) as connection:
@@ -547,7 +639,7 @@ class FaceService:
                 ):
                     connection.execute(f"DELETE FROM {table}")
                 connection.execute(
-                    "DELETE FROM pipeline_meta WHERE key IN ('media_scan', 'pending_enrollment')"
+                    "DELETE FROM pipeline_meta WHERE key IN ('media_scan', 'pending_enrollment', 'watched_enrollment_root')"
                 )
                 audit(
                     connection,

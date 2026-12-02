@@ -122,14 +122,26 @@ def create_app(
                 logging.getLogger(__name__).debug("Reconnect auto face scan skipped", exc_info=True)
 
         async def _folder_watcher_loop(interval: int) -> None:
+            from app.faces.enrollment_watcher import EnrollmentWatcher
+
             watcher = FolderWatcher(
                 lambda: archive_settings.engine_settings(),
                 lambda: maybe_start_auto_indexing(archive_engine),
                 on_roots_reconnected=_on_roots_reconnected,
             )
+            enroll_watcher = (
+                EnrollmentWatcher(
+                    face_service.get_watched_enrollment_root,
+                    lambda _changed: face_service.auto_enroll_watched_changes(),
+                )
+                if face_service is not None
+                else None
+            )
             while True:
                 try:
                     await watcher.poll_once()
+                    if enroll_watcher is not None and face_service is not None and face_service.is_enabled():
+                        await enroll_watcher.poll_once()
                     await asyncio.sleep(interval)
                 except asyncio.CancelledError:
                     return

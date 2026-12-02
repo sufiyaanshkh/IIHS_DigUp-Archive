@@ -151,7 +151,8 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
     }
     previousIndexState.current = current;
   }, [indexing.data?.state, queryClient]);
-  const searchEnabled = urlStateLoaded && (searchQuery.length > 0 && searchQuery.length <= 500 || Boolean(personFilters))
+  const hasExplicitPeople = activePeople.length > 0 || activeExcludedPeople.length > 0;
+  const searchEnabled = urlStateLoaded && (searchQuery.length > 0 && searchQuery.length <= 500 || hasExplicitPeople)
     && health.data?.digup_cli_available === true;
   const textSearchEnabled = urlStateLoaded && searchQuery.length > 0 && searchQuery.length <= 500
     && health.data?.digup_cli_available === true;

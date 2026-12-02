@@ -209,6 +209,29 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
               <X aria-hidden="true" className="size-4" />
             </button>
           ) : null}
+          {facesEnabled && facePeople.length > 0 ? (
+            <>
+              <span className="h-5 border-l border-rule-grey/45" aria-hidden="true" />
+              <button
+                type="button"
+                aria-label="Browse enrolled people"
+                aria-expanded={peoplePickerOpen}
+                onClick={() => {
+                  setPeoplePickerFilter("");
+                  setPendingQueryWithoutName(null);
+                  setActivePeopleIndex(0);
+                  setPeoplePickerOpen((open) => !open);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-brick ${peoplePickerOpen || selectedPeople.length > 0 ? "bg-warm-sand text-brick" : "text-ink/70 hover:bg-sand-deep/50 hover:text-ink"}`}
+              >
+                <Users aria-hidden="true" className="size-3.5" />
+                <span>People</span>
+                {selectedPeople.length > 0 ? (
+                  <span className="rounded-full bg-brick px-1.5 py-0.5 text-[10px] font-semibold text-white">{selectedPeople.length}</span>
+                ) : null}
+              </button>
+            </>
+          ) : null}
           <span className="h-5 border-l border-rule-grey/45" aria-hidden="true" />
           <select
             aria-label="Search mode"
