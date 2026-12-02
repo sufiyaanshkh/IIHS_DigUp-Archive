@@ -130,15 +130,27 @@ def _read_only_index(index_path: Path) -> sqlite3.Connection:
 def _canonical_root_pairs(
     configured_roots: tuple[Path, ...],
 ) -> tuple[tuple[Path, Path], ...]:
-    """Verify roots, deduplicate identical resolved paths, and keep outermost roots."""
+    """Verify connected roots, skip disconnected drives, deduplicate, and keep outermost roots."""
     verified: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
+    first_error: ScanSafetyError | None = None
     for configured in configured_roots:
-        resolved = _verified_directory(configured)
+        if configured.is_symlink():
+            raise ScanSafetyError("A configured source is unavailable or has an uncertain identity")
+        try:
+            resolved = _verified_directory(configured)
+        except ScanSafetyError as exc:
+            if first_error is None:
+                first_error = exc
+            continue
         if resolved in seen:
             continue
         seen.add(resolved)
         verified.append((Path(os.path.abspath(configured)), resolved))
+    if not verified:
+        if first_error is not None:
+            raise first_error
+        raise ScanSafetyError("A configured source is unavailable or unreadable")
     outermost: list[tuple[Path, Path]] = []
     for configured, resolved in verified:
         if any(
@@ -156,7 +168,15 @@ def enumerate_indexed_media(
     include_videos: bool = True,
 ) -> list[IndexedMedia]:
     root_pairs = _canonical_root_pairs(settings.roots)
-    exclusions = tuple(_verified_directory(path) for path in settings.excluded_folders)
+    exclusions_list: list[Path] = []
+    for path in settings.excluded_folders:
+        if path.is_symlink():
+            raise ScanSafetyError("A configured source is unavailable or has an uncertain identity")
+        try:
+            exclusions_list.append(_verified_directory(path))
+        except ScanSafetyError:
+            continue
+    exclusions = tuple(exclusions_list)
     if settings.index_dir.is_symlink() or not settings.index_dir.is_dir():
         raise ScanSafetyError("The DigUp index location is unavailable or has an uncertain identity")
     index_path = settings.index_dir / "index.sqlite"

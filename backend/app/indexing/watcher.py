@@ -91,9 +91,11 @@ class FolderWatcher:
         self,
         get_settings: Callable[[], EngineSettings],
         trigger_sync: Callable[[], Awaitable[object]],
+        on_roots_reconnected: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         self._get_settings = get_settings
         self._trigger_sync = trigger_sync
+        self._on_roots_reconnected = on_roots_reconnected
         self._fingerprints: dict[Path, tuple[int, int, int]] = {}
         self._initialized = False
 
@@ -114,13 +116,16 @@ class FolderWatcher:
             self._initialized = True
             return False
 
-        changed = False
+        reconnected = [root for root in current if root not in self._fingerprints]
+        changed = bool(reconnected)
         for root, fp in current.items():
             prev = self._fingerprints.get(root)
-            if prev is None or prev != fp:
+            if prev is not None and prev != fp:
                 changed = True
-            self._fingerprints[root] = fp
+        self._fingerprints = dict(current)
 
         if changed:
             await self._trigger_sync()
+        if reconnected and self._on_roots_reconnected is not None:
+            await self._on_roots_reconnected()
         return changed

@@ -12,9 +12,10 @@ from app.faces.config import FacesConfig
 from app.faces.db import initialize as init_db
 from app.faces.enrollment import _filter_enrollment_detections
 from app.faces.enrollment_watcher import EnrollmentWatcher
-from app.faces.scanner import _canonical_root_pairs, _write_scan_state
+from app.faces.scanner import ScanSafetyError, _canonical_root_pairs, _write_scan_state
 from app.faces.search import verified_search_roots
 from app.faces.service import FaceService
+from app.indexing.watcher import FolderWatcher
 
 
 class FacesAutoPipelineTests(unittest.TestCase):
@@ -153,6 +154,56 @@ class FacesAutoPipelineTests(unittest.TestCase):
         )
         search_roots = tuple(r for r, _ in verified_search_roots(settings))
         self.assertEqual(search_roots, (parent.resolve(), disjoint.resolve()))
+
+    def test_disconnected_drive_is_skipped_when_other_root_is_online(self) -> None:
+        online = self.tmp / "local_photos"
+        online.mkdir()
+        disconnected = self.tmp / "unplugged_ssd"
+
+        pairs = _canonical_root_pairs((online, disconnected))
+        self.assertEqual(tuple(r for _, r in pairs), (online.resolve(),))
+
+        with self.assertRaises(ScanSafetyError):
+            _canonical_root_pairs((disconnected,))
+
+    def test_folder_watcher_triggers_reconnect_callback_when_drive_returns(self) -> None:
+        online = self.tmp / "local_media"
+        drive = self.tmp / "external_drive"
+        offline_tmp = self.tmp / "external_drive_offline"
+        online.mkdir()
+        drive.mkdir()
+        (drive / "event.jpg").write_bytes(b"photo")
+
+        settings = EngineSettings(
+            executable=self.tmp / "digup",
+            index_dir=self.tmp / "index",
+            model_dir=self.tmp / "models",
+            roots=(online, drive),
+        )
+        sync_cb = AsyncMock()
+        reconnect_cb = AsyncMock()
+        watcher = FolderWatcher(
+            lambda: settings,
+            sync_cb,
+            on_roots_reconnected=reconnect_cb,
+        )
+
+        # Baseline poll: both roots online
+        self.assertFalse(asyncio.run(watcher.poll_once()))
+        sync_cb.assert_not_awaited()
+        reconnect_cb.assert_not_awaited()
+
+        # Disconnect external drive: no false trigger
+        drive.rename(offline_tmp)
+        self.assertFalse(asyncio.run(watcher.poll_once()))
+        sync_cb.assert_not_awaited()
+        reconnect_cb.assert_not_awaited()
+
+        # Reconnect external drive with identical files: triggers both sync & face scan
+        offline_tmp.rename(drive)
+        self.assertTrue(asyncio.run(watcher.poll_once()))
+        sync_cb.assert_awaited_once()
+        reconnect_cb.assert_awaited_once()
 
 
 if __name__ == "__main__":

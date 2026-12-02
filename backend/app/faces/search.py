@@ -349,7 +349,10 @@ def attach_current_index_paths(
         return []
     root_map = {}
     for configured_root in settings.roots:
-        root = _verified_directory(configured_root)
+        try:
+            root = _verified_directory(configured_root)
+        except ScanSafetyError:
+            continue
         root_map[source_root_id(root)] = (Path(os.path.abspath(configured_root)), root)
     index = _read_only_index(settings.index_dir / "index.sqlite")
     verified = []

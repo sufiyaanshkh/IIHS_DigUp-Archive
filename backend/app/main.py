@@ -113,10 +113,19 @@ def create_app(
                 except Exception:
                     logging.getLogger(__name__).exception("Periodic media handle purge failed")
 
+        async def _on_roots_reconnected() -> None:
+            if face_service is None or not face_service.is_enabled():
+                return
+            try:
+                await face_service.start_scan(rescan_all=False)
+            except Exception:
+                logging.getLogger(__name__).debug("Reconnect auto face scan skipped", exc_info=True)
+
         async def _folder_watcher_loop(interval: int) -> None:
             watcher = FolderWatcher(
                 lambda: archive_settings.engine_settings(),
                 lambda: maybe_start_auto_indexing(archive_engine),
+                on_roots_reconnected=_on_roots_reconnected,
             )
             while True:
                 try:
@@ -134,7 +143,7 @@ def create_app(
                 await asyncio.to_thread(archive_engine.purge_expired_handles)
                 purge_task = asyncio.create_task(_purge_handles_loop())
             poll_seconds = auto_index_poll_seconds()
-            if guarded_indexing_enabled() and poll_seconds > 0:
+            if (guarded_indexing_enabled() or face_service is not None) and poll_seconds > 0:
                 watcher_task = asyncio.create_task(_folder_watcher_loop(poll_seconds))
             if face_service is not None:
                 face_service.initialize()
