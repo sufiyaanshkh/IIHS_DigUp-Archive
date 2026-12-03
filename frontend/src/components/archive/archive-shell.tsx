@@ -274,8 +274,8 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
   const personSearchNotice = personSearchBanner(search.data ?? {});
 
   return (
-    <main className="bg-sand-deep/70 p-2 sm:p-3">
-      <section className="flex h-[calc(100dvh-16px)] w-full flex-col overflow-hidden rounded-xl border border-rule-grey/70 bg-white shadow-[0_18px_60px_rgba(34,34,34,0.14)] sm:h-[calc(100dvh-24px)]" aria-label="IIHS Media Archive search window">
+    <main className="bg-sand-deep/55 p-2 sm:p-3">
+      <section className="flex h-[calc(100dvh-16px)] w-full flex-col overflow-hidden rounded-xl border border-rule-grey/50 bg-white shadow-[0_10px_34px_rgba(34,34,34,0.07)] sm:h-[calc(100dvh-24px)]" aria-label="IIHS Media Archive search window">
         <ArchiveToolbar
           canManageArchive={canManageArchive}
           canManageUsers={user.role === "SUPER_ADMIN" || user.role === "ADMIN"}
@@ -328,7 +328,7 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
           onExcludedPeopleChange={setExcludePeople}
         />
         <ArchiveSectionNav active="search" canPeople={canReviewFaces} canReview={canReviewFaces} />
-        {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 px-4 py-3 text-sm text-ink/70">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
+        {effectiveScope === "code" ? <div className="shrink-0 border-b border-rule-grey/40 bg-sand-light/60 px-4 py-2.5 text-xs text-ink/75 sm:px-6">Searching the separate code index. Configure code folders in Settings and index them separately.</div> : <ResultFilters active={filter} counts={counts} limit={resultLimit} onChange={setFilter} />}
         {faceControlsEnabled && (personFilters || identifiedPeople.length > 0) ? <PeopleFilters
           facets={personFilters && search.data?.people_facets?.length ? search.data.people_facets : identifiedPeople}
           included={activePeople}
@@ -349,12 +349,16 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
             }
           }}
           onModeChange={setPeopleMode}
+          onClear={() => {
+            setPeople([]);
+            setExcludePeople([]);
+          }}
         /> : null}
-        {faceControlsEnabled && personSearchNotice ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-ink/70">{personSearchNotice}</p> : null}
-        {rejectPersonMatch.error instanceof Error ? <p role="alert" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{rejectPersonMatch.error.message}</p> : null}
-        {search.data?.warning || (finalShown && searchQuery.length > 0 && mode === "hybrid" && search.data && !search.data.meaning) ? <p role="status" className="shrink-0 border-b border-rule-grey/40 px-4 py-2 text-sm text-brick">{search.data?.warning ?? "Meaning search was not used; showing keyword results."}</p> : null}
+        {faceControlsEnabled && personSearchNotice ? <p role="status" className="shrink-0 border-b border-rule-grey/40 bg-sand-light/60 px-4 py-2 text-xs text-ink/75 sm:px-6">{personSearchNotice}</p> : null}
+        {rejectPersonMatch.error instanceof Error ? <p role="alert" className="shrink-0 border-b border-rule-grey/40 bg-brick/[0.06] px-4 py-2 text-xs text-brick sm:px-6">{rejectPersonMatch.error.message}</p> : null}
+        {search.data?.warning || (finalShown && searchQuery.length > 0 && mode === "hybrid" && search.data && !search.data.meaning) ? <p role="status" className="shrink-0 border-b border-rule-grey/40 bg-warm-sand/65 px-4 py-2 text-xs text-brick sm:px-6">{search.data?.warning ?? "Meaning search was not used; showing keyword results."}</p> : null}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <section ref={resultsRef} aria-label="Search results" className={`${compactDetails && previewOpen && selectedResult ? "hidden xl:block" : ""} min-h-0 min-w-0 flex-1 overflow-auto`}>
+          <section ref={resultsRef} aria-label="Search results" className={`${compactDetails && previewOpen && selectedResult ? "hidden xl:block" : ""} min-h-0 min-w-0 flex-1 overflow-auto bg-white`}>
             {results.length || !weakerCount ? <ResultsGrid results={results} selectedId={selectedResult?.id ?? ""} canRejectPersonMatch={canSearchPeople && facesEnabled} onRejectPersonMatch={(result, personId) => rejectPersonMatch.mutate({ handle: result.id, personId })} onSelect={(result) => {
               setSelected(result.id);
               setPreviewOpen(true);
@@ -364,12 +368,12 @@ export function ArchiveShell({ user }: { user: AuthenticatedUser }) {
               showExamples={effectiveScope === "archive"} onExample={setQuery} /> : null}
             {weakerCount > 0 && !searchError ? <button type="button" aria-expanded={showWeaker}
               onClick={() => setExpandedWeakerKey(showWeaker ? null : weakerKey)}
-              className="mx-4 mb-4 rounded-md px-2 py-1 text-sm font-medium text-brick focus-visible:outline-2 focus-visible:outline-brick sm:mx-6">
+              className="mx-4 mb-5 inline-flex h-9 items-center rounded-md border border-rule-grey/50 bg-sand-light/70 px-3 text-xs font-medium text-brick transition-colors hover:border-brick/40 hover:bg-warm-sand focus-visible:outline-2 focus-visible:outline-brick sm:mx-6">
               {showWeaker ? "Hide weaker matches" : `Show ${weakerCount} weaker ${weakerCount === 1 ? "match" : "matches"}`}
             </button> : null}
           </section>
-          {previewOpen && selectedResult ? <div ref={detailsRef} role="region" aria-label="Selected result details" tabIndex={-1} className={`${compactDetails ? "flex" : "hidden"} min-h-0 w-full flex-col overflow-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brick xl:flex xl:w-[clamp(352px,27vw,512px)] xl:shrink-0`}>
-            <button type="button" className="min-h-11 border-b border-rule-grey/40 px-5 text-left text-sm font-medium text-brick focus-visible:outline-2 focus-visible:outline-brick xl:hidden" onClick={() => {
+          {previewOpen && selectedResult ? <div ref={detailsRef} role="region" aria-label="Selected result details" tabIndex={-1} className={`${compactDetails ? "flex" : "hidden"} min-h-0 w-full flex-col overflow-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brick xl:flex xl:w-[clamp(360px,28vw,512px)] xl:shrink-0`}>
+            <button type="button" className="min-h-11 border-b border-rule-grey/40 bg-sand-light/70 px-5 text-left text-sm font-medium text-brick transition-colors hover:bg-warm-sand focus-visible:outline-2 focus-visible:outline-brick xl:hidden" onClick={() => {
               setCompactDetails(false);
               requestAnimationFrame(() => resultsRef.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus());
             }}>← Back to results</button>

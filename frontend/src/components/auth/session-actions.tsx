@@ -24,12 +24,32 @@ export function SessionActions() {
     }
   }, [session.error]);
 
-  return <div className="flex min-w-0 items-center gap-2">
-    {session.data ? <span className="hidden max-w-36 truncate text-sm text-ink/70 lg:inline" title={session.data.display_name}>{session.data.display_name}</span> : null}
-    <Button type="button" variant="ghost" size="small" disabled={!session.data || logout.isPending}
-      onClick={() => logout.mutate()} aria-label="Sign out">
-      <LogOut aria-hidden="true" className="size-4" /><span className="hidden sm:inline">Sign out</span>
-    </Button>
-    {logout.error ? <span role="alert" className="sr-only">{logout.error.message}</span> : null}
-  </div>;
+  return (
+    <div className="flex min-w-0 items-center gap-2">
+      {session.data ? (
+        <span
+          className="hidden max-w-36 truncate border-r border-rule-grey/45 pr-3 text-sm text-ink/75 lg:inline"
+          title={session.data.display_name}
+        >
+          {session.data.display_name}
+        </span>
+      ) : null}
+      <Button
+        type="button"
+        variant="ghost"
+        size="small"
+        disabled={!session.data || logout.isPending}
+        onClick={() => logout.mutate()}
+        aria-label="Sign out"
+      >
+        <LogOut aria-hidden="true" className="size-4" />
+        <span className="hidden sm:inline">Sign out</span>
+      </Button>
+      {logout.error ? (
+        <span role="alert" className="sr-only">
+          {logout.error.message}
+        </span>
+      ) : null}
+    </div>
+  );
 }

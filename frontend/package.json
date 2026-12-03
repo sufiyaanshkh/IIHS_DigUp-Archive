@@ -9,8 +9,12 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@astryxdesign/cli": "^0.7.17",
+    "@astryxdesign/core": "^0.7.17",
+    "@astryxdesign/theme-neutral": "^0.7.17",
     "@hookform/resolvers": "^7.0.8",
     "@radix-ui/react-slot": "^1.5.0",
+    "@stylexjs/stylex": "^0.19.2",
     "@tanstack/react-query": "^5.108.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",

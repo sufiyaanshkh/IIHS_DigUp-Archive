@@ -16,7 +16,8 @@ export function FaceCalibrationPanel() {
 
   useEffect(() => {
     let active = true;
-    facesApi.calibration()
+    facesApi
+      .calibration()
       .then((result) => {
         if (!active) return;
         setStatus(result);
@@ -28,7 +29,9 @@ export function FaceCalibrationPanel() {
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, []);
 
   async function runCalibration() {
@@ -56,63 +59,152 @@ export function FaceCalibrationPanel() {
   }
 
   const calibration = status?.calibration;
-  return <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
-    <div className="border-b border-rule-grey/35 px-4 py-3 sm:px-5">
-      <h2 className="text-sm font-semibold text-ink">Review calibration</h2>
-      <p className="mt-1 text-xs leading-5 text-ink/55">
-        Calibration uses only human-reviewed detections for the current model and pipeline. Image and video are the operational groups; no demographic grouping is collected.
-      </p>
-    </div>
-    <div className="space-y-3 px-4 py-4 sm:px-5">
-      {error ? <p role="alert" className="text-sm text-brick">{error}</p> : null}
-      {loading ? <p role="status" className="text-sm text-ink/55">Loading calibration…</p> : null}
-      {!loading && !calibration ? <p className="text-sm text-ink/55">No calibration has been completed for this model and pipeline.</p> : null}
-      {calibration && !status?.valid_for_current_pipeline
-        ? <p role="status" className="text-sm text-amber-900">The saved calibration is stale. Review and label detections for the current model and recalibrate before enabling auto-accept.</p>
-        : null}
-      {calibration ? <>
-        <p className="text-xs text-ink/60">
-          {calibration.validation_count} reviewed examples · {calibration.positives} confirmed · {calibration.negatives} rejected
-        </p>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div className="rounded-md bg-sand-light p-3 text-xs">
-            <p className="font-medium text-ink">Overall</p>
-            <p className="mt-1 text-ink/65">Precision {percentage(calibration.metrics.overall.precision)}</p>
-            <p className="text-ink/65">Recall {percentage(calibration.metrics.overall.recall)}</p>
-          </div>
-          {calibration.metrics.by_group.map((group) => <div key={group.group} className="rounded-md bg-sand-light p-3 text-xs">
-            <p className="font-medium capitalize text-ink">{group.group}</p>
-            <p className="mt-1 text-ink/65">Precision {percentage(group.precision)}</p>
-            <p className="text-ink/65">Recall {percentage(group.recall)}</p>
-          </div>)}
+  return (
+    <section className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-rule-grey/35 bg-sand-light/45 px-5 py-4">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-ink">Review calibration</h2>
+          <p className="mt-1 text-xs leading-5 text-ink/60">
+            Calibration uses only human-reviewed detections for the current model and pipeline. Image and video are the
+            operational groups; no demographic grouping is collected.
+          </p>
         </div>
-        {calibration.metrics.by_person.length ? <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead><tr className="border-b border-rule-grey/35 text-ink/55">
-              <th className="py-2 pr-3 font-medium">Person</th><th className="py-2 pr-3 font-medium">Precision</th><th className="py-2 pr-3 font-medium">Recall</th><th className="py-2 font-medium">Reviewed</th>
-            </tr></thead>
-            <tbody>{calibration.metrics.by_person.map((person) => <tr key={person.person_id} className="border-b border-rule-grey/20">
-              <td className="py-2 pr-3 text-ink">{person.display_name}</td>
-              <td className="py-2 pr-3 text-ink/65">{percentage(person.precision)}</td>
-              <td className="py-2 pr-3 text-ink/65">{percentage(person.recall)}</td>
-              <td className="py-2 text-ink/65">{person.positive_count + person.negative_count}</td>
-            </tr>)}</tbody>
-          </table>
-        </div> : null}
-      </> : null}
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" size="small" disabled={busy || loading} onClick={() => void runCalibration()}>
-          {busy ? "Working…" : "Run calibration"}
-        </Button>
-        {calibration ? <Button type="button" variant="outline" size="small"
-          disabled={busy || !status?.can_enable_auto_accept}
-          onClick={() => void toggleAutoAccept(!calibration.auto_accept_enabled)}>
-          {calibration.auto_accept_enabled ? "Disable auto-accept" : "Enable auto-accept"}
-        </Button> : null}
+        {calibration ? (
+          <span
+            className={`shrink-0 rounded-md border px-2.5 py-1 text-xs font-medium ${
+              calibration.auto_accept_enabled
+                ? "border-emerald-800/20 bg-emerald-50/80 text-emerald-900"
+                : "border-rule-grey/45 bg-white text-ink/70"
+            }`}
+          >
+            {calibration.auto_accept_enabled ? "Auto-accept on" : "Auto-accept off"}
+          </span>
+        ) : null}
       </div>
-      <p className="text-xs text-ink/55">
-        Auto-accept remains off after calibration and is blocked until at least 20 reviewed examples include five confirmed and five rejected labels. Recalibrate after model or pipeline changes.
-      </p>
-    </div>
-  </section>;
+
+      <div className="space-y-4 px-5 py-4">
+        {error ? (
+          <p role="alert" className="rounded-md border border-brick/30 bg-brick/5 px-3 py-2 text-xs text-brick">
+            {error}
+          </p>
+        ) : null}
+        {loading ? (
+          <p role="status" className="text-sm text-ink/60">
+            Loading calibration…
+          </p>
+        ) : null}
+        {!loading && !calibration ? (
+          <p className="text-sm text-ink/60">No calibration has been completed for this model and pipeline.</p>
+        ) : null}
+        {calibration && !status?.valid_for_current_pipeline ? (
+          <p role="status" className="rounded-md border border-amber-800/25 bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-950">
+            The saved calibration is stale. Review and label detections for the current model and recalibrate before
+            enabling auto-accept.
+          </p>
+        ) : null}
+
+        {calibration ? (
+          <>
+            <p className="font-mono text-xs text-ink/65 tabular-nums">
+              {calibration.validation_count.toLocaleString("en-US")} reviewed examples,{" "}
+              {calibration.positives.toLocaleString("en-US")} confirmed,{" "}
+              {calibration.negatives.toLocaleString("en-US")} rejected
+            </p>
+
+            <div className="grid divide-y divide-rule-grey/30 overflow-hidden rounded-md border border-rule-grey/40 bg-sand-light/45 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+              <div className="p-4">
+                <p className="text-xs font-medium text-ink/70">Overall</p>
+                <dl className="mt-2 space-y-1 text-xs">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-ink/55">Precision</dt>
+                    <dd className="font-mono text-sm font-semibold text-ink tabular-nums">
+                      {percentage(calibration.metrics.overall.precision)}
+                    </dd>
+                  </div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="text-ink/55">Recall</dt>
+                    <dd className="font-mono text-sm font-semibold text-ink tabular-nums">
+                      {percentage(calibration.metrics.overall.recall)}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+
+              {calibration.metrics.by_group.map((group) => (
+                <div key={group.group} className="p-4">
+                  <p className="text-xs font-medium capitalize text-ink/70">{group.group}</p>
+                  <dl className="mt-2 space-y-1 text-xs">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <dt className="text-ink/55">Precision</dt>
+                      <dd className="font-mono text-sm font-semibold text-ink tabular-nums">
+                        {percentage(group.precision)}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <dt className="text-ink/55">Recall</dt>
+                      <dd className="font-mono text-sm font-semibold text-ink tabular-nums">
+                        {percentage(group.recall)}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              ))}
+            </div>
+
+            {calibration.metrics.by_person.length ? (
+              <div className="overflow-x-auto rounded-md border border-rule-grey/35">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-rule-grey/35 bg-sand-light/60 text-ink/65">
+                      <th className="px-3 py-2 font-medium">Person</th>
+                      <th className="px-3 py-2 text-right font-medium">Precision</th>
+                      <th className="px-3 py-2 text-right font-medium">Recall</th>
+                      <th className="px-3 py-2 text-right font-medium">Reviewed</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-rule-grey/25 bg-white">
+                    {calibration.metrics.by_person.map((person) => (
+                      <tr key={person.person_id} className="hover:bg-sand-light/40">
+                        <td className="px-3 py-2 font-medium text-ink">{person.display_name}</td>
+                        <td className="px-3 py-2 text-right font-mono text-ink/75 tabular-nums">
+                          {percentage(person.precision)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-ink/75 tabular-nums">
+                          {percentage(person.recall)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono text-ink/75 tabular-nums">
+                          {(person.positive_count + person.negative_count).toLocaleString("en-US")}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+          </>
+        ) : null}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button type="button" size="small" disabled={busy || loading} onClick={() => void runCalibration()}>
+            {busy ? "Working…" : "Run calibration"}
+          </Button>
+          {calibration ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="small"
+              disabled={busy || !status?.can_enable_auto_accept}
+              onClick={() => void toggleAutoAccept(!calibration.auto_accept_enabled)}
+            >
+              {calibration.auto_accept_enabled ? "Disable auto-accept" : "Enable auto-accept"}
+            </Button>
+          ) : null}
+        </div>
+        <p className="text-xs leading-5 text-ink/55">
+          Auto-accept remains off after calibration and is blocked until at least 20 reviewed examples include five
+          confirmed and five rejected labels. Recalibrate after model or pipeline changes.
+        </p>
+      </div>
+    </section>
+  );
 }

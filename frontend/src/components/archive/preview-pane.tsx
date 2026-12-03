@@ -109,8 +109,8 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
     }
   }
   return (
-    <aside aria-label="Selected result preview" className="flex flex-1 flex-col border-rule-grey/45 bg-sand-light xl:border-l">
-      <div className="relative mx-5 mt-5 aspect-[4/3] overflow-hidden rounded-lg border border-rule-grey/35 bg-white">
+    <aside aria-label="Selected result preview" className="flex flex-1 flex-col border-rule-grey/40 bg-sand-light/55 xl:border-l">
+      <div className="relative mx-5 mt-5 aspect-[4/3] overflow-hidden rounded-lg border border-rule-grey/40 bg-white shadow-[0_1px_3px_rgba(34,34,34,0.04)]">
         {result.kind === "video" && playingVideo ? (
           <video ref={videoRef} controls preload="metadata" aria-label={`Play ${result.name}`} className="h-full w-full object-contain"
             src={archiveApi.mediaStreamUrl(result.id)}
@@ -141,7 +141,7 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
             className="object-contain"
           />
         ) : (
-          <div className="grid h-full place-items-center text-brick/70"><Icon aria-hidden="true" className="size-14" strokeWidth={1.2} /></div>
+          <div className="grid h-full place-items-center text-brick/70"><Icon aria-hidden="true" className="size-12" strokeWidth={1.25} /></div>
         )}
         {faceBoxesVisible && facesAtPosition.length ? (() => {
           const vw = mediaSize?.w ?? 1;
@@ -158,18 +158,18 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
               const width = bw * vw;
               const height = bh * vh;
               return <g key={`${face.person_id}-${face.frame_ms ?? "image"}-${index}`}>
-                <rect x={x} y={y} width={width} height={height} fill="none" stroke="#a33b2d" strokeWidth={strokeW} rx={strokeW} />
-                <text x={x} y={Math.max(fontSize + labelPad, y - labelPad)} fill="white" stroke="#222" strokeWidth={labelStroke} paintOrder="stroke" fontSize={fontSize} fontWeight="600">{face.name}</text>
+                <rect x={x} y={y} width={width} height={height} fill="none" stroke="#8c2914" strokeWidth={strokeW} rx={strokeW} />
+                <text x={x} y={Math.max(fontSize + labelPad, y - labelPad)} fill="white" stroke="#222222" strokeWidth={labelStroke} paintOrder="stroke" fontSize={fontSize} fontWeight="600">{face.name}</text>
               </g>;
             })}
           </svg>;
         })() : null}
-        {!photography && (result.engine_kind === "pdf" || result.location) ? <span className="absolute bottom-3 left-3 rounded-full bg-ink/70 px-2.5 py-1 font-mono text-[11px] text-white">{result.engine_kind === "pdf" ? `p. ${page}` : result.location}</span> : null}
+        {!photography && (result.engine_kind === "pdf" || result.location) ? <span className="absolute bottom-2.5 left-2.5 rounded bg-ink/75 px-2 py-0.5 font-mono text-[11px] tabular-nums text-white">{result.engine_kind === "pdf" ? `p. ${page}` : result.location}</span> : null}
       </div>
       <div className="flex flex-1 flex-col px-5 pb-5 pt-4">
-        {faceOverlayEnabled && photography ? <div className="mb-3">
+        {faceOverlayEnabled && photography ? <div className="mb-3 rounded-md border border-rule-grey/35 bg-white px-3 py-2.5">
           <button type="button" aria-pressed={faceBoxesVisible} onClick={() => setFaceBoxesVisible((visible) => !visible)}
-            className="text-xs font-medium text-brick focus-visible:outline-2 focus-visible:outline-brick">
+            className="text-xs font-medium text-brick underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-brick">
             {faceBoxesVisible ? "Hide face boxes" : "Show face boxes"}
           </button>
           {faceOverlayLoading ? <p role="status" className="mt-1 text-xs text-ink/60">Loading face locations…</p> : null}
@@ -178,17 +178,17 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
           {facesAtPosition.length > 0 ? (
             <div className="mt-2 flex flex-wrap gap-1.5" aria-label="Recognized people">
               {facesAtPosition.map((face, index) => (
-                <span key={`${face.person_id}-chip-${index}`} className="inline-flex items-center gap-1.5 rounded-full bg-sand-light px-2.5 py-1 text-xs text-ink">
+                <span key={`${face.person_id}-chip-${index}`} className="inline-flex items-center gap-1.5 rounded-md border border-rule-grey/35 bg-sand-light/80 px-2 py-0.5 text-xs text-ink">
                   <span className="font-medium">{face.name}</span>
                   {face.confidence != null ? (
-                    <span className="font-mono text-[11px] text-brick">{Math.round(face.confidence)}%</span>
+                    <span className="font-mono text-[11px] tabular-nums text-brick">{Math.round(face.confidence)}%</span>
                   ) : null}
                 </span>
               ))}
             </div>
           ) : null}
         </div> : null}
-        {result.kind === "video" && !playingVideo ? <Button type="button" variant="outline" onClick={() => setPlayingVideo(true)}>Play video</Button> : null}
+        {result.kind === "video" && !playingVideo ? <Button type="button" variant="outline" className="h-9" onClick={() => setPlayingVideo(true)}>Play video</Button> : null}
         {result.kind === "audio" ? <audio ref={audioRef} controls preload="metadata" aria-label={`Play ${result.name}`} className="w-full"
           src={archiveApi.mediaStreamUrl(result.id)}
           onLoadedMetadata={(event) => {
@@ -197,72 +197,72 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
             }
           }}
           onError={() => setPlaybackError(true)} /> : null}
-        {playbackError ? <p role="alert" className="mt-2 text-sm text-brick">Playback is unavailable in this browser. You can download the original.</p> : null}
-        {result.engine_kind === "pdf" ? <div className="mt-3 flex items-center justify-between gap-2" aria-label="PDF page navigation">
-          <Button type="button" variant="outline" size="small" disabled={page <= 1} onClick={() => { setPreviewError(false); setPage((value) => value - 1); }}>Previous</Button>
-          <span className="text-xs text-ink/70">Page {page}{pageCount ? ` of ${pageCount}` : ""}</span>
-          <Button type="button" variant="outline" size="small" disabled={pageCount != null && page >= pageCount} onClick={() => { setPreviewError(false); setPage((value) => value + 1); }}>Next</Button>
+        {playbackError ? <p role="alert" className="mt-2 text-xs text-brick">Playback is unavailable in this browser. You can download the original.</p> : null}
+        {result.engine_kind === "pdf" ? <div className="mt-3 flex items-center justify-between gap-2 rounded-md border border-rule-grey/40 bg-white px-2.5 py-2" aria-label="PDF page navigation">
+          <Button type="button" variant="outline" size="small" className="h-8 px-2.5 text-xs" disabled={page <= 1} onClick={() => { setPreviewError(false); setPage((value) => value - 1); }}>Previous</Button>
+          <span className="font-mono text-xs tabular-nums text-ink/75">Page {page}{pageCount ? ` of ${pageCount}` : ""}</span>
+          <Button type="button" variant="outline" size="small" className="h-8 px-2.5 text-xs" disabled={pageCount != null && page >= pageCount} onClick={() => { setPreviewError(false); setPage((value) => value + 1); }}>Next</Button>
         </div> : null}
-        {result.kind === "video" || result.kind === "audio" ? <div className="mt-3">
+        {result.kind === "video" || result.kind === "audio" ? <div className="mt-3 rounded-md border border-rule-grey/40 bg-white p-3">
           <div className="flex items-end gap-2">
-            <label className="min-w-0 flex-1 text-xs text-ink/70">Time (seconds)
+            <label className="min-w-0 flex-1 text-xs font-medium text-ink/70">Time (seconds)
               <input type="number" min="0" max={duration ?? undefined} step="any" value={timeInput}
                 onChange={(event) => { setTimeInput(event.target.value); setTimeError(null); }}
-                className="mt-1 h-9 w-full rounded-md border border-rule-grey/50 bg-white px-2 text-sm text-ink" />
+                className="mt-1 h-9 w-full rounded-md border border-rule-grey/55 bg-sand-light/40 px-2.5 font-mono text-sm tabular-nums text-ink outline-none transition-colors focus:border-brick focus:bg-white focus:ring-2 focus:ring-brick/12" />
             </label>
-            <Button type="button" variant="outline" size="small" onClick={navigateTime}>Go</Button>
+            <Button type="button" variant="outline" size="small" className="h-9" onClick={navigateTime}>Go</Button>
           </div>
-          {timeError ? <p role="alert" className="mt-1 text-xs text-brick">{timeError}</p> : null}
+          {timeError ? <p role="alert" className="mt-1.5 text-xs text-brick">{timeError}</p> : null}
         </div> : null}
-        {!photography ? <h2 className="break-words text-lg font-semibold leading-6 text-ink">{result.name}</h2> : null}
-        {!photography ? <p className="mt-1 break-all text-sm text-ink/70">{result.folder}</p> : null}
-        {!photography ? <p className="mt-1 truncate text-sm text-ink/70">{metadataLoading ? "Loading metadata…" : result.details}</p> : null}
-        {!photography && metadata?.metadata && Object.entries(metadata.metadata).length ? <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-sm text-ink/70">{Object.entries(metadata.metadata).slice(0, 4).map(([key, value]) => <div key={key} className="min-w-0"><dt className="capitalize">{key.replaceAll("_", " ")}</dt><dd className="truncate font-medium text-ink">{value}</dd></div>)}</dl> : null}
+        {!photography ? <h2 className="mt-3 break-words font-serif text-lg font-normal leading-6 tracking-[-0.015em] text-ink">{result.name}</h2> : null}
+        {!photography ? <p className="mt-1 break-all text-xs text-ink/65">{result.folder}</p> : null}
+        {!photography ? <p className="mt-1 truncate font-mono text-xs tabular-nums text-ink/60">{metadataLoading ? "Loading metadata…" : result.details}</p> : null}
+        {!photography && metadata?.metadata && Object.entries(metadata.metadata).length ? <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-2 rounded-md border border-rule-grey/35 bg-white p-3 text-xs text-ink/70">{Object.entries(metadata.metadata).slice(0, 4).map(([key, value]) => <div key={key} className="min-w-0"><dt className="capitalize text-ink/55">{key.replaceAll("_", " ")}</dt><dd className="mt-0.5 truncate font-mono font-medium tabular-nums text-ink">{value}</dd></div>)}</dl> : null}
         {photography ? <section aria-label="File information" className="mt-4 border-t border-rule-grey/35 pt-4">
-          <h3 className="text-sm font-semibold text-ink">File information</h3>
-          <dl className="mt-3 space-y-3">
-            {[
-              ["Filename", result.name || "Not available"],
-              ["Type", result.kind || "Not available"],
-              ["Size", metadataLoading ? "Loading…" : metadata?.current_size != null ? formatBytes(metadata.current_size) : "Not available"],
-              ["Dimensions", imageMetadataLoading ? "Loading…" : imageMetadata?.dimensions || "Not available"],
-              ["Source-relative location", metadataLoading ? "Loading…" : metadata?.source_relative_path || "Not available"],
-            ].map(([label, value]) => <div key={label} className="grid grid-cols-2 gap-3 text-sm leading-5">
-              <dt className="text-ink/70">{label}</dt>
-              <dd className="break-all text-right font-medium text-ink">{value}</dd>
+          <h3 className="text-xs font-semibold text-ink">File information</h3>
+          <dl className="mt-2.5 divide-y divide-rule-grey/25 rounded-md border border-rule-grey/35 bg-white px-3">
+            {([
+              ["Filename", result.name || "Not available", false],
+              ["Type", result.kind || "Not available", false],
+              ["Size", metadataLoading ? "Loading…" : metadata?.current_size != null ? formatBytes(metadata.current_size) : "Not available", true],
+              ["Dimensions", imageMetadataLoading ? "Loading…" : imageMetadata?.dimensions || "Not available", true],
+              ["Source-relative location", metadataLoading ? "Loading…" : metadata?.source_relative_path || "Not available", false],
+            ] as const).map(([label, value, isMono]) => <div key={label} className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-3 py-2 text-xs leading-5">
+              <dt className="text-ink/60">{label}</dt>
+              <dd className={`break-all text-right font-medium text-ink ${isMono ? "font-mono tabular-nums" : ""}`}>{value}</dd>
             </div>)}
           </dl>
         </section> : null}
         {photography ? <section aria-label="Photography metadata" className="mt-4 border-t border-rule-grey/35 pt-4">
-          <h3 className="text-sm font-semibold text-ink">Photography details</h3>
-          {imageMetadataLoading ? <p role="status" className="mt-2 text-sm text-ink/70">Reading embedded metadata…</p> : null}
-          {imageMetadataError ? <p role="alert" className="mt-2 text-sm text-brick">{imageMetadataError}</p> : null}
-          {!imageMetadataLoading ? <dl className="mt-3 space-y-3">
-            {photographyFields.map((field) => <div key={field.id} className="grid grid-cols-2 gap-3 text-sm leading-5">
-              <dt className="text-ink/70">{field.label}</dt>
-              <dd className="break-words text-right font-medium text-ink">{imageMetadata?.[field.id] || "Not available"}</dd>
-            </div>)}
+          <h3 className="text-xs font-semibold text-ink">Photography details</h3>
+          {imageMetadataLoading ? <p role="status" className="mt-2 text-xs text-ink/65">Reading embedded metadata…</p> : null}
+          {imageMetadataError ? <p role="alert" className="mt-2 text-xs text-brick">{imageMetadataError}</p> : null}
+          {!imageMetadataLoading ? <dl className="mt-2.5 divide-y divide-rule-grey/25 rounded-md border border-rule-grey/35 bg-white px-3">
+            {photographyFields.map((field) => {
+              const isTechnical = ["aperture", "iso", "shutter_speed", "exposure_compensation", "capture_time"].includes(field.id);
+              return <div key={field.id} className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] gap-3 py-2 text-xs leading-5">
+                <dt className="text-ink/60">{field.label}</dt>
+                <dd className={`break-words text-right font-medium text-ink ${isTechnical ? "font-mono tabular-nums" : ""}`}>{imageMetadata?.[field.id] || "Not available"}</dd>
+              </div>;
+            })}
           </dl> : null}
         </section> : null}
-        <div className="mt-4 flex items-start gap-2.5 border-t border-rule-grey/35 pt-3">
-          <span className="mt-0.5 size-2 shrink-0 rounded-full bg-brick" aria-hidden="true" />
-          <div>
-            <p className="text-sm font-medium text-ink">{result.reason}</p>
-            {result.excerpt ? <>
-              <p className={`mt-1 whitespace-pre-wrap text-sm leading-5 text-ink/70 ${expandedExcerpt ? "" : "line-clamp-3"}`}>{highlightedExcerpt(result.excerpt)}</p>
-              <button type="button" aria-expanded={expandedExcerpt}
-                onClick={() => setExpandedExcerpt((expanded) => !expanded)}
-                className="mt-1 text-xs font-medium text-brick focus-visible:outline-2 focus-visible:outline-brick">
-                {expandedExcerpt ? "Show less" : "Show full excerpt"}
-              </button>
-            </> : null}
-          </div>
+        <div className="mt-4 rounded-md border border-rule-grey/40 border-l-2 border-l-brick bg-white p-3.5">
+          <p className="text-xs font-medium text-ink">{result.reason}</p>
+          {result.excerpt ? <>
+            <p className={`mt-1.5 whitespace-pre-wrap text-sm leading-5 text-ink/75 ${expandedExcerpt ? "" : "line-clamp-3"}`}>{highlightedExcerpt(result.excerpt)}</p>
+            <button type="button" aria-expanded={expandedExcerpt}
+              onClick={() => setExpandedExcerpt((expanded) => !expanded)}
+              className="mt-2 text-xs font-medium text-brick underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-brick">
+              {expandedExcerpt ? "Show less" : "Show full excerpt"}
+            </button>
+          </> : null}
         </div>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Button type="button" onClick={downloadOriginal}>Download original</Button>
-          <Button type="button" variant="outline" onClick={openLocally}>Open in Preview</Button>
+        <div className="mt-4 flex flex-wrap gap-2 border-t border-rule-grey/35 pt-4">
+          <Button type="button" className="h-9" onClick={downloadOriginal}>Download original</Button>
+          <Button type="button" variant="outline" className="h-9" onClick={openLocally}>Open in Preview</Button>
         </div>
-        {downloadError || metadataError ? <p role="alert" className="mt-2 text-sm text-brick">{downloadError ?? metadataError}</p> : previewError ? <p role="alert" className="mt-2 text-sm text-brick">Preview unavailable for this page or media.</p> : !photography ? <p className="mt-2 text-xs text-ink/70">{result.location ? `Source location: ${result.location}` : "Preview and metadata from DigUp."}</p> : null}
+        {downloadError || metadataError ? <p role="alert" className="mt-2 text-xs text-brick">{downloadError ?? metadataError}</p> : previewError ? <p role="alert" className="mt-2 text-xs text-brick">Preview unavailable for this page or media.</p> : !photography ? <p className="mt-2.5 font-mono text-[11px] tabular-nums text-ink/60">{result.location ? `Source location: ${result.location}` : "Preview and metadata from DigUp."}</p> : null}
       </div>
     </aside>
   );

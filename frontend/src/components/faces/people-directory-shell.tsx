@@ -21,7 +21,7 @@ function PersonAvatar({ person }: { person: FaceDirectoryPerson }) {
   const [failed, setFailed] = useState(false);
   if (!person.has_avatar || failed) {
     return (
-      <div className="grid size-16 shrink-0 place-items-center rounded-full bg-warm-sand text-base font-semibold text-brick">
+      <div className="grid size-16 shrink-0 place-items-center rounded-full border border-rule-grey/40 bg-warm-sand text-base font-semibold text-brick">
         {initials(person.display_name)}
       </div>
     );
@@ -58,8 +58,8 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
     const filtered = needle
       ? list.filter(
           (person) =>
-            person.display_name.toLocaleLowerCase().includes(needle)
-            || (person.employee_id?.toLocaleLowerCase().includes(needle) ?? false),
+            person.display_name.toLocaleLowerCase().includes(needle) ||
+            (person.employee_id?.toLocaleLowerCase().includes(needle) ?? false),
         )
       : list;
     return [...filtered].sort((a, b) =>
@@ -70,25 +70,35 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
   }, [directoryQuery.data, filter, sortBy]);
 
   return (
-    <main className="bg-sand-deep/70 p-2 sm:p-3">
+    <main className="min-h-screen bg-sand-light p-2 sm:p-4">
       <section
         aria-label="IIHS Media Archive people"
-        className="flex h-[calc(100dvh-16px)] w-full flex-col overflow-hidden rounded-xl border border-rule-grey/70 bg-white shadow-[0_18px_60px_rgba(34,34,34,0.14)] sm:h-[calc(100dvh-24px)]"
+        className="mx-auto flex h-[calc(100dvh-16px)] w-full max-w-[1440px] flex-col overflow-hidden rounded-xl border border-rule-grey/60 bg-white shadow-[0_12px_40px_rgba(34,34,34,0.08)] sm:h-[calc(100dvh-32px)]"
       >
-        <header className="flex min-h-[68px] shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rule-grey/50 bg-white px-4 py-2 sm:px-6">
+        <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rule-grey/45 bg-white px-4 py-2 sm:px-6">
           <div className="flex items-center gap-3 border-r border-rule-grey/40 pr-4">
-            <Image src="/IIHS-logo.svg" alt="IIHS" width={37} height={26} className="h-[25px] w-auto" priority />
+            <Image src="/IIHS-logo.svg" alt="IIHS" width={37} height={26} className="h-6 w-auto" priority />
             <span className="whitespace-nowrap text-sm font-semibold text-ink">Media Archive</span>
           </div>
           <div className="flex min-w-0 items-center gap-1 sm:gap-2">
             {canManage ? (
-              <Link href="/settings" aria-label="Settings" title="Settings" className="grid size-9 place-items-center rounded-md text-ink/65 hover:bg-sand-deep/45 focus-visible:outline-2 focus-visible:outline-brick">
-                <Settings className="size-[18px]" />
+              <Link
+                href="/settings"
+                aria-label="Settings"
+                title="Settings"
+                className="grid size-9 place-items-center rounded-md text-ink/65 transition-colors hover:bg-sand-light hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+              >
+                <Settings className="size-4" strokeWidth={1.6} />
               </Link>
             ) : null}
             {canManageUsers ? (
-              <Link href="/admin" aria-label="User administration" title="User administration" className="grid size-9 place-items-center rounded-md text-ink/65 hover:bg-sand-deep/45 focus-visible:outline-2 focus-visible:outline-brick">
-                <Users className="size-[18px]" />
+              <Link
+                href="/admin"
+                aria-label="User administration"
+                title="User administration"
+                className="grid size-9 place-items-center rounded-md text-ink/65 transition-colors hover:bg-sand-light hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+              >
+                <Users className="size-4" strokeWidth={1.6} />
               </Link>
             ) : null}
             <SessionActions />
@@ -97,16 +107,20 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
 
         <ArchiveSectionNav active="people" canPeople canReview={canReview} />
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule-grey/35 bg-sand-light/60 px-4 py-3 sm:px-6">
-          <div>
-            <h1 className="text-base font-semibold text-ink">People</h1>
-            <p className="text-xs text-ink/60">
-              {directoryQuery.data ? `${directoryQuery.data.length} enrolled ${directoryQuery.data.length === 1 ? "person" : "people"}` : "Loading enrolled people…"}
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-rule-grey/40 bg-warm-sand/45 px-4 py-4 sm:px-6">
+          <div className="min-w-0">
+            <h1 className="font-serif text-xl font-medium tracking-tight text-ink">People</h1>
+            <p className="mt-0.5 text-xs text-ink/65 tabular-nums">
+              {directoryQuery.data
+                ? `${directoryQuery.data.length.toLocaleString("en-US")} enrolled ${
+                    directoryQuery.data.length === 1 ? "person" : "people"
+                  }`
+                : "Loading enrolled people…"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex h-9 items-center gap-2 rounded-lg border border-rule-grey/60 bg-white px-2.5 text-ink focus-within:border-brick/70">
-              <Search aria-hidden="true" className="size-4 text-ink/45" />
+            <label className="flex h-10 items-center gap-2 rounded-md border border-rule-grey/60 bg-white px-3 text-ink focus-within:border-brick focus-within:ring-2 focus-within:ring-brick/15">
+              <Search aria-hidden="true" className="size-4 text-ink/50" strokeWidth={1.6} />
               <input
                 type="search"
                 value={filter}
@@ -120,7 +134,7 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
               aria-label="Sort people"
               value={sortBy}
               onChange={(event) => setSortBy(event.target.value as "appearances" | "name")}
-              className="h-9 rounded-lg border border-rule-grey/60 bg-white px-2.5 text-xs font-medium text-ink focus-visible:outline-2 focus-visible:outline-brick"
+              className="h-10 rounded-md border border-rule-grey/60 bg-white px-3 text-xs font-medium text-ink outline-none transition-colors focus:border-brick focus:ring-2 focus:ring-brick/15"
             >
               <option value="appearances">Most spotted</option>
               <option value="name">Name (A–Z)</option>
@@ -132,45 +146,48 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
           {directoryQuery.isLoading ? (
             <p className="text-sm text-ink/60">Loading people directory…</p>
           ) : directoryQuery.isError ? (
-            <p role="alert" className="rounded-md border border-brick/25 bg-[#fff6f3] px-3 py-2 text-sm text-brick">
+            <p role="alert" className="rounded-md border border-brick/30 bg-brick/5 px-4 py-3 text-sm text-brick">
               {directoryQuery.error instanceof Error ? directoryQuery.error.message : "Could not load people directory."}
             </p>
           ) : people.length === 0 ? (
-            <div className="rounded-lg border border-rule-grey/45 bg-sand-light/60 p-6 text-center">
+            <div className="rounded-lg border border-rule-grey/45 bg-sand-light/60 p-8 text-center">
               <p className="text-sm font-medium text-ink">
                 {filter.trim() ? "No enrolled people match that filter." : "No people enrolled yet."}
               </p>
               {canManageUsers && !filter.trim() ? (
                 <p className="mt-2 text-xs text-ink/60">
                   Enroll employee reference photos in{" "}
-                  <Link href="/settings" className="font-medium text-brick underline">Settings → People</Link>.
+                  <Link href="/settings" className="font-medium text-brick underline underline-offset-2">
+                    Settings / People
+                  </Link>
+                  .
                 </p>
               ) : null}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {people.map((person) => (
                 <Link
                   key={person.id}
                   href={`/people/${encodeURIComponent(person.id)}`}
-                  className="group flex items-center gap-3.5 rounded-xl border border-rule-grey/45 bg-white p-3.5 transition-all hover:border-brick/45 hover:bg-sand-light/55 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-brick"
+                  className="group flex items-center gap-4 rounded-lg border border-rule-grey/45 bg-white p-4 transition-colors hover:border-brick/50 hover:bg-sand-light/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
                 >
                   <PersonAvatar person={person} />
                   <div className="min-w-0 flex-1">
-                    <h2 className="truncate text-sm font-semibold text-ink group-hover:text-brick">
+                    <h2 className="truncate text-sm font-semibold text-ink transition-colors group-hover:text-brick">
                       {person.display_name}
                     </h2>
                     {person.employee_id ? (
-                      <p className="truncate font-mono text-[11px] text-ink/50">{person.employee_id}</p>
+                      <p className="mt-0.5 truncate font-mono text-xs text-ink/55">{person.employee_id}</p>
                     ) : null}
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2.5 text-xs text-ink/65">
+                    <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-ink/65 tabular-nums">
                       <span className="inline-flex items-center gap-1">
-                        <ImageIcon aria-hidden="true" className="size-3.5 text-brick/75" />
-                        {person.image_count} {person.image_count === 1 ? "image" : "images"}
+                        <ImageIcon aria-hidden="true" className="size-3.5 text-brick/75" strokeWidth={1.6} />
+                        {person.image_count.toLocaleString("en-US")} {person.image_count === 1 ? "image" : "images"}
                       </span>
                       <span className="inline-flex items-center gap-1">
-                        <Video aria-hidden="true" className="size-3.5 text-brick/75" />
-                        {person.video_count} {person.video_count === 1 ? "video" : "videos"}
+                        <Video aria-hidden="true" className="size-3.5 text-brick/75" strokeWidth={1.6} />
+                        {person.video_count.toLocaleString("en-US")} {person.video_count === 1 ? "video" : "videos"}
                       </span>
                     </div>
                   </div>

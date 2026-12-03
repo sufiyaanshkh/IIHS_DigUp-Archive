@@ -42,10 +42,14 @@ export function FaceReviewPanel() {
         setItems(queue.detections);
         setPeople(options);
         setTotal(queue.total);
-        setDrafts((current) => Object.fromEntries(queue.detections.map((item) => [
-          item.detection_id,
-          current[item.detection_id] ?? defaultDraft(item),
-        ])));
+        setDrafts((current) =>
+          Object.fromEntries(
+            queue.detections.map((item) => [
+              item.detection_id,
+              current[item.detection_id] ?? defaultDraft(item),
+            ]),
+          ),
+        );
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : "The review queue could not be loaded.");
       } finally {
@@ -53,7 +57,9 @@ export function FaceReviewPanel() {
       }
     }
     void load();
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [offset, reloadKey]);
 
   async function decide(item: FaceReviewItem, action: "confirm" | "reject" | "someone_else") {
@@ -75,13 +81,15 @@ export function FaceReviewPanel() {
         ...(action === "someone_else" ? { person_id: draft.personId } : {}),
         reason: draft.reason.trim(),
       });
-      setNotice(action === "confirm"
-        ? decision.reference_added
-          ? "Confirmed. A visually diverse reference was added."
-          : `Confirmed. No reference was added (${decision.reference_reason.replace(/_/g, " ")}).`
-        : decision.hard_negative_stored
-          ? "Decision saved and encrypted hard-negative stored."
-          : "Decision saved.");
+      setNotice(
+        action === "confirm"
+          ? decision.reference_added
+            ? "Confirmed. A visually diverse reference was added."
+            : `Confirmed. No reference was added (${decision.reference_reason.replace(/_/g, " ")}).`
+          : decision.hard_negative_stored
+            ? "Decision saved and encrypted hard-negative stored."
+            : "Decision saved.",
+      );
       setReloadKey((value) => value + 1);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The review decision could not be saved.");
@@ -90,75 +98,210 @@ export function FaceReviewPanel() {
     }
   }
 
-  return <section className="mx-auto w-full max-w-6xl space-y-4 p-4 sm:p-6">
-    <header>
-      <Link href="/archive" className="inline-flex items-center gap-2 text-xs font-medium text-ink/60 transition-colors hover:text-brick">
-        <ArrowLeft aria-hidden="true" className="size-4" /> Back to archive
-      </Link>
-      <h1 className="mt-3 text-xl font-semibold text-ink">People review queue</h1>
-      <p className="mt-1 text-sm leading-6 text-ink/60">
-        Review uncertain matches in priority order. Confirmed detections may add a diverse encrypted reference; rejected matches are retained as encrypted hard negatives.
-      </p>
-    </header>
-    {error ? <p role="alert" className="rounded-md border border-brick/25 bg-white p-3 text-sm text-brick">{error}</p> : null}
-    {notice ? <p role="status" className="rounded-md border border-rule-grey/35 bg-white p-3 text-sm text-ink">{notice}</p> : null}
-    {loading ? <p role="status" className="text-sm text-ink/60">Loading review queue…</p> : null}
-    {!loading && items.length === 0 ? <p className="rounded-md border border-rule-grey/35 bg-white p-4 text-sm text-ink/60">No detections are waiting for review.</p> : null}
-    <div className="grid gap-4 lg:grid-cols-2">
-      {items.map((item) => {
-        const draft = drafts[item.detection_id] ?? defaultDraft(item);
-        const isBusy = busyId === item.detection_id;
-        const frame = item.frame_ms == null ? null : item.frame_ms / 1000;
-        return <article key={item.detection_id} className="overflow-hidden rounded-lg border border-rule-grey/40 bg-white">
-          <div className="relative aspect-[4/3] bg-sand-light">
-            <Image src={item.preview_url} alt={`Review preview of ${item.name}`} fill unoptimized className="object-contain" />
-            <svg aria-label="Face under review" className="pointer-events-none absolute inset-0 size-full" viewBox="0 0 1 1" preserveAspectRatio="xMidYMid meet">
-              <rect x={item.bbox[0]} y={item.bbox[1]} width={item.bbox[2]} height={item.bbox[3]} fill="none" stroke="#a33b2d" strokeWidth="0.004" />
-            </svg>
+  return (
+    <main className="min-h-screen bg-sand-light p-2 sm:p-4">
+      <section className="mx-auto flex min-h-[calc(100dvh-16px)] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-rule-grey/60 bg-white shadow-[0_12px_40px_rgba(34,34,34,0.08)] sm:min-h-[calc(100dvh-32px)]">
+        <header className="flex flex-wrap items-start justify-between gap-4 border-b border-rule-grey/45 bg-warm-sand/55 px-5 py-4 sm:px-8">
+          <div className="min-w-0 max-w-2xl">
+            <Link
+              href="/archive"
+              className="inline-flex items-center gap-2 text-xs font-medium text-ink/65 transition-colors hover:text-brick focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+            >
+              <ArrowLeft aria-hidden="true" className="size-4" strokeWidth={1.6} />
+              Back to archive
+            </Link>
+            <h1 className="mt-2 font-serif text-2xl font-medium tracking-tight text-ink">People review queue</h1>
+            <p className="mt-1 text-sm leading-6 text-ink/65">
+              Review uncertain matches in priority order. Confirmed detections may add a diverse encrypted reference;
+              rejected matches are retained as encrypted hard negatives.
+            </p>
           </div>
-          <div className="space-y-3 p-4">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">{item.person_name}</h2>
-              <p className="mt-1 text-xs text-ink/55">
-                Proposed match · {item.kind}{frame == null ? "" : ` · ${frame.toFixed(1)} seconds`}
-              </p>
+          {!loading ? (
+            <span className="rounded-md border border-rule-grey/45 bg-white px-3 py-1.5 font-mono text-xs font-medium text-ink/75 tabular-nums">
+              {total.toLocaleString("en-US")} pending
+            </span>
+          ) : null}
+        </header>
+
+        <div className="flex-1 space-y-5 p-5 sm:p-8">
+          {error ? (
+            <p role="alert" className="rounded-md border border-brick/30 bg-brick/5 px-4 py-3 text-sm text-brick">
+              {error}
+            </p>
+          ) : null}
+          {notice ? (
+            <p role="status" className="rounded-md border border-emerald-800/20 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-900">
+              {notice}
+            </p>
+          ) : null}
+          {loading ? (
+            <p role="status" className="text-sm text-ink/60">
+              Loading review queue…
+            </p>
+          ) : null}
+          {!loading && items.length === 0 ? (
+            <div className="rounded-lg border border-rule-grey/45 bg-sand-light/60 p-8 text-center">
+              <p className="text-sm font-medium text-ink">No detections are waiting for review.</p>
             </div>
-            <label className="block text-xs font-medium text-ink/70">
-              Review reason
-              <textarea value={draft.reason} maxLength={500} rows={2} disabled={isBusy}
-                onChange={(event) => setDrafts((current) => ({
-                  ...current,
-                  [item.detection_id]: { ...draft, reason: event.target.value },
-                }))}
-                className="mt-1 w-full rounded-md border border-rule-grey/45 p-2 text-sm text-ink" />
-            </label>
-            <label className="block text-xs font-medium text-ink/70">
-              If this is someone else, choose the correct enrolled person
-              <select value={draft.personId} disabled={isBusy}
-                onChange={(event) => setDrafts((current) => ({
-                  ...current,
-                  [item.detection_id]: { ...draft, personId: event.target.value },
-                }))}
-                className="mt-1 h-9 w-full rounded-md border border-rule-grey/45 bg-white px-2 text-sm text-ink">
-                <option value="">Choose a person</option>
-                {people.map((person) => <option key={person.id} value={person.id}>{person.display_name}</option>)}
-              </select>
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <Button type="button" size="small" disabled={isBusy} onClick={() => void decide(item, "confirm")}>Confirm</Button>
-              <Button type="button" variant="outline" size="small" disabled={isBusy} onClick={() => void decide(item, "someone_else")}>Someone else</Button>
-              <Button type="button" variant="outline" size="small" disabled={isBusy} onClick={() => void decide(item, "reject")}>Reject</Button>
-            </div>
+          ) : null}
+
+          <div className="grid gap-5 lg:grid-cols-2">
+            {items.map((item) => {
+              const draft = drafts[item.detection_id] ?? defaultDraft(item);
+              const isBusy = busyId === item.detection_id;
+              const frame = item.frame_ms == null ? null : item.frame_ms / 1000;
+              return (
+                <article
+                  key={item.detection_id}
+                  className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white"
+                >
+                  <div className="relative aspect-[4/3] bg-sand-light">
+                    <Image
+                      src={item.preview_url}
+                      alt={`Review preview of ${item.name}`}
+                      fill
+                      unoptimized
+                      className="object-contain"
+                    />
+                    <svg
+                      aria-label="Face under review"
+                      className="pointer-events-none absolute inset-0 size-full"
+                      viewBox="0 0 1 1"
+                      preserveAspectRatio="xMidYMid meet"
+                    >
+                      <rect
+                        x={item.bbox[0]}
+                        y={item.bbox[1]}
+                        width={item.bbox[2]}
+                        height={item.bbox[3]}
+                        fill="none"
+                        stroke="#a33b2d"
+                        strokeWidth="0.004"
+                      />
+                    </svg>
+                  </div>
+
+                  <div className="space-y-4 border-t border-rule-grey/35 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-semibold text-ink">{item.person_name}</h2>
+                        <p className="mt-0.5 text-xs text-ink/60 tabular-nums">
+                          Proposed match ({item.kind}
+                          {frame == null ? "" : `, ${frame.toFixed(1)}s`})
+                        </p>
+                      </div>
+                      <span className="truncate font-mono text-xs text-ink/50" title={item.name}>
+                        {item.name}
+                      </span>
+                    </div>
+
+                    <label className="block text-xs font-medium text-ink/70">
+                      Review reason
+                      <textarea
+                        value={draft.reason}
+                        maxLength={500}
+                        rows={2}
+                        disabled={isBusy}
+                        onChange={(event) =>
+                          setDrafts((current) => ({
+                            ...current,
+                            [item.detection_id]: { ...draft, reason: event.target.value },
+                          }))
+                        }
+                        className="mt-1.5 w-full rounded-md border border-rule-grey/55 bg-white p-2.5 text-sm text-ink outline-none transition-colors focus:border-brick focus:ring-2 focus:ring-brick/15"
+                      />
+                    </label>
+
+                    <label className="block text-xs font-medium text-ink/70">
+                      If this is someone else, choose the correct enrolled person
+                      <select
+                        value={draft.personId}
+                        disabled={isBusy}
+                        onChange={(event) =>
+                          setDrafts((current) => ({
+                            ...current,
+                            [item.detection_id]: { ...draft, personId: event.target.value },
+                          }))
+                        }
+                        className="mt-1.5 h-10 w-full rounded-md border border-rule-grey/55 bg-white px-2.5 text-sm text-ink outline-none transition-colors focus:border-brick focus:ring-2 focus:ring-brick/15"
+                      >
+                        <option value="">Choose a person</option>
+                        {people.map((person) => (
+                          <option key={person.id} value={person.id}>
+                            {person.display_name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-2 border-t border-rule-grey/25 pt-3">
+                      <Button
+                        type="button"
+                        size="small"
+                        disabled={isBusy}
+                        onClick={() => void decide(item, "confirm")}
+                      >
+                        Confirm
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="small"
+                        disabled={isBusy}
+                        onClick={() => void decide(item, "someone_else")}
+                      >
+                        Someone else
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="small"
+                        disabled={isBusy}
+                        onClick={() => void decide(item, "reject")}
+                      >
+                        Reject
+                      </Button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
           </div>
-        </article>;
-      })}
-    </div>
-    {total > 25 ? <div className="flex items-center justify-between">
-      <Button type="button" variant="outline" size="small" disabled={offset === 0 || loading}
-        onClick={() => { setLoading(true); setOffset(Math.max(0, offset - 25)); }}>Previous</Button>
-      <span className="text-xs text-ink/55">{offset + 1}–{Math.min(offset + items.length, total)} of {total}</span>
-      <Button type="button" variant="outline" size="small" disabled={offset + 25 >= total || loading}
-        onClick={() => { setLoading(true); setOffset(offset + 25); }}>Next</Button>
-    </div> : null}
-  </section>;
+
+          {total > 25 ? (
+            <div className="flex items-center justify-between border-t border-rule-grey/35 pt-4">
+              <Button
+                type="button"
+                variant="outline"
+                size="small"
+                disabled={offset === 0 || loading}
+                onClick={() => {
+                  setLoading(true);
+                  setOffset(Math.max(0, offset - 25));
+                }}
+              >
+                Previous
+              </Button>
+              <span className="font-mono text-xs text-ink/65 tabular-nums">
+                {(offset + 1).toLocaleString("en-US")}–{Math.min(offset + items.length, total).toLocaleString("en-US")}{" "}
+                of {total.toLocaleString("en-US")}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="small"
+                disabled={offset + 25 >= total || loading}
+                onClick={() => {
+                  setLoading(true);
+                  setOffset(offset + 25);
+                }}
+              >
+                Next
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      </section>
+    </main>
+  );
 }
