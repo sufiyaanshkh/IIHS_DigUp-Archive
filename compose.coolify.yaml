@@ -1,0 +1,124 @@
+# Coolify / Linux Docker Compose stack for IIHS Media Archive (DigUp Web).
+# Designed for Linux servers / IIHS Data Centre managed by Coolify.
+# Windows workstations should continue using native Start-DigUp.bat (see docs/HOSTING_WINDOWS.md).
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    # Internal-only service: NEVER publish host ports or attach a public Coolify domain.
+    # All browser traffic enters through `frontend`, which proxies /api/*, /auth/*, and /healthz.
+    expose:
+      - "8000"
+    environment:
+      IIHS_ENV: ${IIHS_ENV:-production}
+      IIHS_PUBLIC_ORIGIN: ${IIHS_PUBLIC_ORIGIN:-}
+      IIHS_ALLOWED_ORIGINS: ${IIHS_ALLOWED_ORIGINS:-}
+      IIHS_TRUSTED_PROXIES: ${IIHS_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
+      IIHS_NATIVE_FOLDER_PICKER: ${IIHS_NATIVE_FOLDER_PICKER:-0}
+      IIHS_DEMO_REGISTRATION_ALLOWED: ${IIHS_DEMO_REGISTRATION_ALLOWED:-0}
+      IIHS_SESSION_MAX_AGE_SECONDS: ${IIHS_SESSION_MAX_AGE_SECONDS:-43200}
+      IIHS_GUARDED_INDEXING_ENABLED: ${IIHS_GUARDED_INDEXING_ENABLED:-true}
+      IIHS_AUTO_INDEX_POLL_SECONDS: ${IIHS_AUTO_INDEX_POLL_SECONDS:-30}
+      IIHS_DIGUP_ROOTS: ${IIHS_DIGUP_ROOTS:-/data/archive}
+      IIHS_DIGUP_INDEX_DIR: ${IIHS_DIGUP_INDEX_DIR:-/app/var/digup-stage3a/index}
+      IIHS_DIGUP_MODELS: ${IIHS_DIGUP_MODELS:-/home/appuser/.cache/digup/models}
+      IIHS_DIGUP_CLI: ${IIHS_DIGUP_CLI:-}
+      IIHS_PREVIEW_CACHE_MAX_MB: ${IIHS_PREVIEW_CACHE_MAX_MB:-512}
+      # Optional Microsoft Entra ID (OIDC)
+      IIHS_ENTRA_TENANT_ID: ${IIHS_ENTRA_TENANT_ID:-}
+      IIHS_ENTRA_CLIENT_ID: ${IIHS_ENTRA_CLIENT_ID:-}
+      IIHS_ENTRA_CLIENT_SECRET: ${IIHS_ENTRA_CLIENT_SECRET:-}
+      IIHS_ENTRA_REDIRECT_URI: ${IIHS_ENTRA_REDIRECT_URI:-}
+      # Facial recognition feature flag (keep false until HR/legal approval & IIHS_FACES_KEY set)
+      IIHS_FACES_ENABLED: ${IIHS_FACES_ENABLED:-false}
+      IIHS_FACES_KEY: ${IIHS_FACES_KEY:-}
+      IIHS_FACES_MODEL: ${IIHS_FACES_MODEL:-arcface_l}
+      IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS: ${IIHS_FACES_ALLOW_NONCOMMERCIAL_MODELS:-false}
+      IIHS_FACES_DET_SIZE: ${IIHS_FACES_DET_SIZE:-1024}
+      IIHS_FACES_SAME_PERSON_MIN_SIMILARITY: ${IIHS_FACES_SAME_PERSON_MIN_SIMILARITY:-0.36}
+      IIHS_FACES_AUTO_ACCEPT_THRESHOLD: ${IIHS_FACES_AUTO_ACCEPT_THRESHOLD:-0.45}
+      IIHS_FACES_AUTO_ACCEPT_MARGIN: ${IIHS_FACES_AUTO_ACCEPT_MARGIN:-0.06}
+      IIHS_FACES_MIN_DETECTOR_SCORE: ${IIHS_FACES_MIN_DETECTOR_SCORE:-0.40}
+      IIHS_FACES_MIN_FACE_SIZE: ${IIHS_FACES_MIN_FACE_SIZE:-32}
+      IIHS_FACES_MIN_SHARPNESS: ${IIHS_FACES_MIN_SHARPNESS:-10.0}
+      IIHS_FACES_MAX_THREADS: ${IIHS_FACES_MAX_THREADS:-2}
+      IIHS_FACES_NICE: ${IIHS_FACES_NICE:-10}
+      IIHS_FACES_SCAN_VIDEOS: ${IIHS_FACES_SCAN_VIDEOS:-true}
+    volumes:
+      - iihs_var:/app/var
+      - iihs_models:/home/appuser/.cache
+      - ${IIHS_HOST_ARCHIVE_PATH:-./archive}:/data/archive
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      # Single-writer SQLite rule (AGENTS.md Rule 3):
+      # The web-owned DigUp index service and SQLite databases (auth.sqlite, faces.sqlite)
+      # require exactly ONE writer. Never scale `backend` above replicas: 1.
+      replicas: 1
+      # Optional NVIDIA GPU reservation for Linux hosts with nvidia-container-toolkit.
+      # Uncomment when deploying on a GPU-equipped Linux server:
+      # resources:
+      #   reservations:
+      #     devices:
+      #       - driver: nvidia
+      #         count: 1
+      #         capabilities: [gpu]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        ARCHIVE_API_ORIGIN: ${ARCHIVE_API_ORIGIN:-http://backend:8000}
+        NEXT_PUBLIC_FEEDBACK_URL: ${NEXT_PUBLIC_FEEDBACK_URL:-}
+        NEXT_PUBLIC_BUILD_VERSION: ${NEXT_PUBLIC_BUILD_VERSION:-}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+      ARCHIVE_API_ORIGIN: ${ARCHIVE_API_ORIGIN:-http://backend:8000}
+    # Coolify routes external HTTPS traffic via Traefik to container port 3017.
+    # Assign your domain (e.g. https://archive.iihs.co.in:3017) to `frontend` in the Coolify UI.
+    expose:
+      - "3017"
+    # Uncomment only for standalone Linux Docker Compose without Coolify's Traefik proxy:
+    # ports:
+    #   - "127.0.0.1:3017:3017"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3017/', { redirect: 'manual' }).then((r) => process.exit(r.status >= 200 && r.status < 400 ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    labels:
+      # Traefik middleware for large media uploads (up to 2 GiB request body, 10 MiB in-memory buffer).
+      # Coolify automatically generates the HTTPS router labels for the domain configured on `frontend`.
+      - "traefik.http.middlewares.iihs-upload-limits.buffering.maxRequestBodyBytes=2147483648"
+      - "traefik.http.middlewares.iihs-upload-limits.buffering.memRequestBodyBytes=10485760"
+      - "traefik.http.middlewares.iihs-upload-limits.buffering.maxResponseBodyBytes=0"
+      # To bind this middleware to Coolify's generated router, attach `iihs-upload-limits@docker`
+      # in Coolify's Custom Labels (replacing <router-name> with your Coolify router ID):
+      # - "traefik.http.routers.<router-name>.middlewares=iihs-upload-limits@docker"
+      # For large video uploads / long-running responses, also increase Traefik proxy timeouts
+      # (e.g. respondingHeadersTimeout / idleConnTimeout = 300s) in Coolify -> Servers -> Proxy.
+
+volumes:
+  iihs_var:
+  iihs_models:

@@ -1,0 +1,32 @@
+# Version control & editor metadata
+.git
+.gitignore
+.DS_Store
+.pytest_cache
+
+# Runtime data, databases, local tests, backups & migration bundles
+var
+var/
+facial_test
+facial_test/
+backups
+backups/
+*.tar.gz
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Environment & secret files (never bake into images)
+.env
+.env*
+**/.env
+**/.env.*
+
+# Language caches & local dependency / build artifacts
+**/node_modules
+frontend/.next
+frontend/out
+backend/.venv
+**/__pycache__
+**/*.pyc
+**/*.pyo
