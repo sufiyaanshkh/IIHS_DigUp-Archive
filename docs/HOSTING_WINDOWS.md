@@ -62,6 +62,11 @@ Copy `iihs-migration-bundle.tar.gz` privately to the Windows PC (via USB/SSD or 
    - Set `IIHS_ALLOWED_ORIGINS=https://<pc-name>.<tailnet>.ts.net,http://localhost:3000`
    - Set `IIHS_FACES_ENABLED=true` (when ready for facial recognition)
    - Set `NEXT_PUBLIC_FEEDBACK_URL` to your feedback form URL (optional).
+8. **Install portable ExifTool (recommended for video & full camera metadata):**
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File deploy\install-exiftool.ps1
+   ```
+   *(Optional for photos — see Section 5 below for the automatic Pillow EXIF fallback.)*
 
 ---
 
@@ -92,3 +97,79 @@ Because Tailscale is already installed on your Windows workstation and MacBook:
      ```
    - `Update-DigUp.bat` automatically backs up databases, stops services, runs `git pull --ff-only`, installs any new deps, rebuilds the frontend, and restarts everything!
    - You can also open the Windows folder directly in **VS Code / Antigravity Remote-SSH** over Tailscale whenever you want to inspect logs or edit live.
+
+---
+
+## 5. Portable ExifTool & Automatic Photo EXIF Fallback
+
+The backend resolves ExifTool in this exact order:
+1. `IIHS_EXIFTOOL` environment variable (if explicitly set)
+2. `exiftool` on the system `PATH`
+3. Portable repo-local `var\tools\exiftool\exiftool.exe` (or `exiftool`)
+
+### Install Portable ExifTool (Zero System Changes)
+
+Run once from the repo folder:
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\install-exiftool.ps1
+```
+- Downloads the official Windows 64-bit ExifTool archive from `exiftool.org`, extracts `exiftool_files\`, and renames `exiftool(-k).exe` to `var\tools\exiftool\exiftool.exe`.
+- Completely portable inside `var\tools\exiftool\` (git-ignored) — makes **zero** changes to Windows `PATH`, registry, Start Menu, or Desktop.
+- Safe to re-run (idempotent). Pass `-Force` to upgrade/reinstall, or `-Version <x.y>` to pin a release.
+
+### Automatic Pillow EXIF Fallback for Photos
+
+If ExifTool is not installed on the Windows host yet, **image files (JPEG, PNG, TIFF, HEIC via `pillow-heif`) still work automatically** using the built-in Pillow EXIF fallback:
+- Extracts camera make/model, lens, aperture, ISO, shutter speed, white balance, exposure compensation, GPS coordinates, capture time (including subseconds and timezone offset), and pixel dimensions with the same allowlisted schema as ExifTool.
+- **Videos still require ExifTool** for container metadata (QuickTime / MP4 tags). Installing portable ExifTool via `deploy\install-exiftool.ps1` enables both photo and video metadata cleanly.
+
+---
+
+## 6. Optional Remote Network Drive (SMB) Workflow
+
+When a team member has an external SSD/HDD plugged into their **macOS or Windows laptop** (on the same office LAN or Tailscale tailnet), you can temporarily mount that shared drive inside the host's configured archive root so it appears in the web app for browser-triggered indexing — without walking the drive over to the Windows workstation.
+
+> **Safety first:**
+> - Always share the external drive **Read-Only** from the laptop so the host can only read/index media.
+> - Always unmount using `deploy\Unmount-NetworkDrive.ps1` before unplugging the drive or sleeping the laptop.
+> - **Never** run `Remove-Item -Recurse` or delete `network-drives\<Name>` in File Explorer while a remote share is mounted.
+
+### Step 1: Share the External Drive on the Team Member's Laptop
+
+- **On macOS:**
+  1. Open **System Settings → General → Sharing → File Sharing** and turn it on.
+  2. Click the `i` button → add the external drive folder under **Shared Folders** and set permissions to **Read Only**.
+  3. Click **Options…** and ensure **Share files and folders using SMB** is checked (enable the team account under Windows File Sharing).
+  4. Note the laptop's LAN or Tailscale IP (e.g. `100.x.y.z`) and share name (e.g. `FieldDrive`) → `\\100.x.y.z\FieldDrive`.
+- **On Windows laptop:**
+  1. Right-click the drive or folder → **Properties → Sharing → Advanced Sharing**.
+  2. Check **Share this folder**, choose a simple share name (e.g. `FieldDrive`), and keep **Permissions** at **Read** only.
+  3. Note the laptop's LAN or Tailscale IP → `\\100.x.y.z\FieldDrive`.
+
+### Step 2: Mount the Share into the Host Archive Root
+
+On the Windows host (either locally or over Tailscale SSH; requires **Administrator PowerShell** or **Windows Developer Mode** enabled for directory symbolic links):
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\Mount-NetworkDrive.ps1 `
+  -SharePath "\\100.x.y.z\FieldDrive" `
+  -Name "FieldDrive-2026" `
+  -ArchiveRoot "D:\IIHS-Archive" `
+  -Username "teamuser"
+```
+- Connects a non-persistent SMB session (`net use ... /persistent:no`) and prompts securely for the password (never pass passwords on the command line).
+- Validates the remote share is reachable and creates a directory symbolic link at `D:\IIHS-Archive\network-drives\FieldDrive-2026`.
+
+### Step 3: Index from the Browser
+
+Open the IIHS Media Archive web app → **Settings → Indexing** (or wait for the automatic poll) — `network-drives\FieldDrive-2026` appears immediately inside your configured archive root for browser-triggered indexing.
+
+### Step 4: Unmount Safely When Done
+
+Before disconnecting the external drive or sleeping the remote laptop, run:
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy\Unmount-NetworkDrive.ps1 `
+  -Name "FieldDrive-2026" `
+  -ArchiveRoot "D:\IIHS-Archive"
+```
+- Verifies the target is strictly a symbolic link (refuses to touch regular directories), removes **only** the symbolic link non-recursively, and closes the SMB session (`net use ... /delete`).
+- **Zero files on the remote drive are modified or deleted.**

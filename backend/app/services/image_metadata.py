@@ -25,6 +25,8 @@ class MetadataExtractionFailed(RuntimeError):
 _CACHE: OrderedDict[tuple[int, int, int, int, str], dict[str, str | None]] = OrderedDict()
 _CACHE_LOCK = RLock()
 _CACHE_LIMIT = 128
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_HEIF_REGISTERED = False
 
 
 def _value(tags: dict[str, Any], *names: str) -> Any:
@@ -209,16 +211,190 @@ def _normalize(tags: dict[str, Any], kind: str) -> dict[str, str | None]:
 
 
 def _metadata_tool() -> str:
-    executable = os.getenv("IIHS_EXIFTOOL") or shutil.which("exiftool")
-    if not executable or not Path(executable).is_file() or not os.access(executable, os.X_OK):
-        raise MetadataToolUnavailable("ExifTool is not available on the server")
-    return executable
+    portable_dir = _REPO_ROOT / "var" / "tools" / "exiftool"
+    candidates: tuple[str | Path | None, ...] = (
+        os.getenv("IIHS_EXIFTOOL"),
+        shutil.which("exiftool"),
+        portable_dir / "exiftool.exe",
+        portable_dir / "exiftool",
+    )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        executable = Path(candidate)
+        if executable.is_file() and os.access(executable, os.X_OK):
+            return str(executable)
+    raise MetadataToolUnavailable("ExifTool is not available on the server")
+
+
+def _ensure_heif_opener() -> None:
+    global _HEIF_REGISTERED
+    if _HEIF_REGISTERED:
+        return
+    try:
+        import pillow_heif
+    except ImportError:
+        _HEIF_REGISTERED = True
+        return
+    pillow_heif.register_heif_opener()
+    _HEIF_REGISTERED = True
+
+
+def _pillow_text(value: Any) -> str | None:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value.replace("\x00", "").strip() or None
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            text = _pillow_text(item)
+            if text is not None:
+                return text
+        return None
+    return _text(value)
+
+
+def _pillow_number(value: Any) -> float | None:
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            number = _pillow_number(item)
+            if number is not None:
+                return number
+        return None
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace").replace("\x00", "").strip()
+    return _number(value)
+
+
+def _gps_dms_to_decimal(value: Any) -> str | None:
+    if isinstance(value, (tuple, list)) and len(value) == 3:
+        parts = [_number(item) for item in value]
+        if any(part is None for part in parts):
+            return None
+        degrees, minutes, seconds = parts
+        if degrees is None or minutes is None or seconds is None:
+            return None
+        if degrees < 0 or minutes < 0 or seconds < 0 or minutes >= 60 or seconds >= 60:
+            return None
+        decimal = degrees + (minutes / 60.0) + (seconds / 3600.0)
+        return _decimal(decimal) if math.isfinite(decimal) else None
+    number = _number(value)
+    return _decimal(number) if number is not None else None
+
+
+def _extract_with_pillow(path: Path, kind: str) -> dict[str, str | None]:
+    try:
+        from PIL import ExifTags, Image
+    except ImportError as exc:
+        raise MetadataToolUnavailable("ExifTool is not available on the server") from exc
+
+    _ensure_heif_opener()
+    tags: dict[str, Any] = {}
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            if width > 0 and height > 0:
+                tags["File:ImageWidth"] = width
+                tags["File:ImageHeight"] = height
+            exif = image.getexif()
+            if exif:
+                ifd0: dict[int, Any] = dict(exif)
+                exif_ifd: dict[int, Any] = {}
+                try:
+                    raw_exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+                    if isinstance(raw_exif_ifd, dict):
+                        exif_ifd = dict(raw_exif_ifd)
+                except (KeyError, TypeError, ValueError):
+                    exif_ifd = {}
+
+                # Merge IFD0 and ExifIFD with ExifIFD taking precedence for Exif-level tags.
+                combined: dict[int, Any] = {**ifd0, **exif_ifd}
+
+                make = _pillow_text(ifd0.get(0x010F))
+                model = _pillow_text(ifd0.get(0x0110))
+                if make is not None:
+                    tags["IFD0:Make"] = make
+                if model is not None:
+                    tags["IFD0:Model"] = model
+
+                lens_make = _pillow_text(combined.get(0xA433))
+                lens_model = _pillow_text(combined.get(0xA434))
+                if lens_make is not None:
+                    tags["ExifIFD:LensMake"] = lens_make
+                if lens_model is not None:
+                    tags["ExifIFD:LensModel"] = lens_model
+
+                f_number = _pillow_number(combined.get(0x829D))
+                if f_number is not None:
+                    tags["ExifIFD:FNumber"] = f_number
+
+                iso = _pillow_number(combined.get(0x8827))
+                if iso is None:
+                    iso = _pillow_number(combined.get(0x8832))
+                if iso is not None:
+                    tags["ExifIFD:ISO"] = iso
+
+                exposure_time = _pillow_number(combined.get(0x829A))
+                if exposure_time is not None:
+                    tags["ExifIFD:ExposureTime"] = exposure_time
+
+                white_balance = _pillow_text(combined.get(0xA403))
+                if white_balance is not None:
+                    tags["ExifIFD:WhiteBalance"] = white_balance
+
+                exposure_bias = _pillow_number(combined.get(0x9204))
+                if exposure_bias is not None:
+                    tags["ExifIFD:ExposureCompensation"] = exposure_bias
+
+                date_original = _pillow_text(combined.get(0x9003))
+                if date_original is not None:
+                    tags["ExifIFD:DateTimeOriginal"] = date_original
+
+                subsec_original = _pillow_text(combined.get(0x9291))
+                if subsec_original is not None:
+                    tags["ExifIFD:SubSecTimeOriginal"] = subsec_original
+
+                offset_original = _pillow_text(combined.get(0x9011))
+                if offset_original is not None:
+                    tags["ExifIFD:OffsetTimeOriginal"] = offset_original
+
+                gps_ifd: dict[int, Any] = {}
+                try:
+                    raw_gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
+                    if isinstance(raw_gps, dict):
+                        gps_ifd = dict(raw_gps)
+                except (KeyError, TypeError, ValueError):
+                    gps_ifd = {}
+                if not gps_ifd and isinstance(ifd0.get(0x8825), dict):
+                    gps_ifd = dict(ifd0[0x8825])
+
+                lat = _gps_dms_to_decimal(gps_ifd.get(2))
+                lat_ref = _pillow_text(gps_ifd.get(1))
+                lon = _gps_dms_to_decimal(gps_ifd.get(4))
+                lon_ref = _pillow_text(gps_ifd.get(3))
+                if lat is not None and lat_ref is not None:
+                    tags["GPS:GPSLatitude"] = lat
+                    tags["GPS:GPSLatitudeRef"] = lat_ref
+                if lon is not None and lon_ref is not None:
+                    tags["GPS:GPSLongitude"] = lon
+                    tags["GPS:GPSLongitudeRef"] = lon_ref
+    except MetadataToolUnavailable:
+        raise
+    except Exception as exc:
+        raise MetadataExtractionFailed("Media metadata could not be read") from exc
+    return _normalize(tags, kind)
 
 
 def _extract(path: Path, kind: str) -> dict[str, str | None]:
     try:
+        tool = _metadata_tool()
+    except MetadataToolUnavailable:
+        if kind == "image":
+            return _extract_with_pillow(path, kind)
+        raise
+    try:
         result = subprocess.run(
-            [_metadata_tool(), "-j", "-api", "structformat=jsonq", "-G1", "-s", "-a", "-n", "--", str(path)],
+            [tool, "-j", "-api", "structformat=jsonq", "-G1", "-s", "-a", "-n", "--", str(path)],
             check=False, capture_output=True, text=True, timeout=12,
         )
         rows = json.loads(result.stdout)

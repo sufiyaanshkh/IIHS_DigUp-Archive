@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import io
+import os
 import shutil
 import sqlite3
 import stat
@@ -26,7 +27,14 @@ from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.engine.supervisor import DigUpAdapter, MediaNotFound, MediaReference
 from app.main import create_app
-from app.services.image_metadata import MetadataExtractionFailed, _extract, _normalize, image_metadata
+from app.services.image_metadata import (
+    MetadataExtractionFailed,
+    MetadataToolUnavailable,
+    _extract,
+    _metadata_tool,
+    _normalize,
+    image_metadata,
+)
 
 
 def _png(path: Path) -> None:
@@ -395,6 +403,121 @@ class FileDetailsTests(unittest.TestCase):
         missing = self.client.get("/api/media/synthetic/checksum", headers={"X-Test-Session": "owner"})
         self.assertEqual(missing.status_code, 404)
         self.assertNotIn("/secret", missing.text)
+
+
+class PortableExifToolAndPillowFallbackTests(unittest.TestCase):
+    def test_discovers_portable_exiftool_when_path_has_no_exiftool(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            repo_root = Path(directory)
+            portable_dir = repo_root / "var" / "tools" / "exiftool"
+            portable_dir.mkdir(parents=True)
+            portable_bin = portable_dir / "exiftool"
+            portable_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            portable_bin.chmod(0o755)
+
+            with patch.dict(os.environ, {}, clear=False) as env, \
+                    patch("app.services.image_metadata.shutil.which", return_value=None), \
+                    patch("app.services.image_metadata._REPO_ROOT", repo_root):
+                env.pop("IIHS_EXIFTOOL", None)
+                self.assertEqual(_metadata_tool(), str(portable_bin))
+
+            # Windows portable exiftool.exe is checked ahead of POSIX exiftool
+            portable_exe = portable_dir / "exiftool.exe"
+            portable_exe.write_bytes(b"MZ")
+            portable_exe.chmod(0o755)
+            with patch.dict(os.environ, {}, clear=False) as env, \
+                    patch("app.services.image_metadata.shutil.which", return_value=None), \
+                    patch("app.services.image_metadata._REPO_ROOT", repo_root):
+                env.pop("IIHS_EXIFTOOL", None)
+                self.assertEqual(_metadata_tool(), str(portable_exe))
+
+            # IIHS_EXIFTOOL takes highest precedence over PATH and portable copy
+            env_bin = repo_root / "custom-exiftool"
+            env_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            env_bin.chmod(0o755)
+            with patch.dict(os.environ, {"IIHS_EXIFTOOL": str(env_bin)}, clear=False), \
+                    patch("app.services.image_metadata.shutil.which", return_value=str(portable_bin)), \
+                    patch("app.services.image_metadata._REPO_ROOT", repo_root):
+                self.assertEqual(_metadata_tool(), str(env_bin))
+
+    def test_pillow_fallback_extracts_exif_from_jpeg_when_exiftool_is_absent(self) -> None:
+        from PIL import ExifTags, Image
+        from PIL.TiffImagePlugin import IFDRational
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            image_path = Path(directory) / "fallback_sample.jpg"
+            img = Image.new("RGB", (320, 240), color=(40, 80, 120))
+            exif = img.getexif()
+            exif[0x010F] = "Canon"
+            exif[0x0110] = "EOS R5"
+            exif[0x8298] = "Private Copyright Notice"
+            exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
+            exif_ifd[0xA433] = "Canon"
+            exif_ifd[0xA434] = "RF 50mm F1.2L"
+            exif_ifd[0x829D] = IFDRational(28, 10)
+            exif_ifd[0x8827] = 400
+            exif_ifd[0x829A] = IFDRational(1, 250)
+            exif_ifd[0xA403] = 0
+            exif_ifd[0x9204] = IFDRational(7, 10)
+            exif_ifd[0x9003] = "2026:11:23 10:20:30"
+            exif_ifd[0x9291] = "0012"
+            exif_ifd[0x9011] = "+05:30"
+            gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+            gps_ifd[1] = "S"
+            gps_ifd[2] = (IFDRational(12, 1), IFDRational(30, 1), IFDRational(0, 1))
+            gps_ifd[3] = "E"
+            gps_ifd[4] = (IFDRational(77, 1), IFDRational(15, 1), IFDRational(0, 1))
+            img.save(image_path, format="JPEG", exif=exif)
+
+            with patch.dict(os.environ, {}, clear=False) as env, \
+                    patch("app.services.image_metadata.shutil.which", return_value=None), \
+                    patch("app.services.image_metadata._REPO_ROOT", Path(directory) / "empty-repo"):
+                env.pop("IIHS_EXIFTOOL", None)
+                result = image_metadata(image_path, kind="image")
+
+            self.assertEqual(result, {
+                "camera": "Canon EOS R5",
+                "lens": "Canon RF 50mm F1.2L",
+                "aperture": "f/2.8",
+                "iso": "400",
+                "shutter_speed": "1/250 sec",
+                "white_balance": "Auto",
+                "exposure_compensation": "+0.7 EV",
+                "location": "-12.5, 77.25",
+                "capture_time": "2026:11:23 10:20:30.0012+05:30",
+                "dimensions": "320 × 240 px",
+            })
+            self.assertNotIn("Private Copyright Notice", str(result))
+
+    def test_pillow_fallback_handles_plain_image_and_corrupt_image_safely(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            plain = Path(directory) / "plain_fallback.png"
+            _png(plain)
+            corrupt = Path(directory) / "secret_corrupt.jpg"
+            corrupt.write_bytes(b"not a valid image")
+
+            with patch("app.services.image_metadata._metadata_tool", side_effect=MetadataToolUnavailable("missing")):
+                result = image_metadata(plain, kind="image")
+                self.assertEqual(result["dimensions"], "1 × 1 px")
+                self.assertTrue(all(value is None for key, value in result.items() if key != "dimensions"))
+
+                with self.assertRaises(MetadataExtractionFailed) as error:
+                    image_metadata(corrupt, kind="image")
+                self.assertNotIn("secret_corrupt", str(error.exception))
+                self.assertNotIn(directory, str(error.exception))
+
+    def test_non_image_kinds_still_raise_unavailable_when_exiftool_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            sample = Path(directory) / "clip.mp4"
+            sample.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            with patch.dict(os.environ, {}, clear=False) as env, \
+                    patch("app.services.image_metadata.shutil.which", return_value=None), \
+                    patch("app.services.image_metadata._REPO_ROOT", Path(directory) / "empty-repo"):
+                env.pop("IIHS_EXIFTOOL", None)
+                for non_image_kind in ("video", "audio", "pdf"):
+                    with self.assertRaises(MetadataToolUnavailable):
+                        image_metadata(sample, kind=non_image_kind)
 
 
 if __name__ == "__main__":
