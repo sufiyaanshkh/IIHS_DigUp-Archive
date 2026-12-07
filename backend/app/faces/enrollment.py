@@ -30,7 +30,8 @@ _IMAGE_EXTENSIONS = {
 } | _RAW_IMAGE_EXTENSIONS
 _MAX_PEOPLE = max(1, min(20000, int(os.getenv("IIHS_FACES_MAX_PEOPLE", "5000"))))
 _MAX_PHOTOS_PER_PERSON = 10
-_MAX_PHOTO_BYTES = 10 * 1024 * 1024 * 1024
+_MAX_PHOTO_BYTES = 128 * 1024 * 1024
+_MAX_RAW_PHOTO_BYTES = 10 * 1024 * 1024 * 1024
 _MAX_CSV_BYTES = 1024 * 1024
 _MAX_IMAGE_PIXELS = 500_000_000
 _MAX_DIRECTORY_ENTRIES = 10_000
@@ -515,7 +516,12 @@ def prepare_enrollment(
                 "crop_id": None,
             }
             try:
-                digest = _hash_stable_file(photo_path, limit=_MAX_PHOTO_BYTES)
+                file_limit = (
+                    _MAX_RAW_PHOTO_BYTES
+                    if photo_path.suffix.casefold() in _RAW_IMAGE_EXTENSIONS
+                    else _MAX_PHOTO_BYTES
+                )
+                digest = _hash_stable_file(photo_path, limit=file_limit)
                 decoded_bytes = _decode_raw_if_needed(photo_path)
                 rgb, image = _open_image(decoded_bytes)
                 sharpness = _sharpness(image)

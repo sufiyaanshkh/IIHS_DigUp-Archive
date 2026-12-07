@@ -170,6 +170,8 @@ class LocalAuthTests(unittest.TestCase):
             db.close()
 
     def test_successful_login_clears_failed_login_buckets(self) -> None:
+        import hashlib
+
         bootstrap(self.db_path, "limit@example.org", "Limit User", "Correct1!")
         failed = self.client.post("/auth/local/login", headers=self.origin, json={
             "email": "LIMIT@example.org", "password": "WrongSynthetic1!",
@@ -179,9 +181,13 @@ class LocalAuthTests(unittest.TestCase):
             "email": " limit@example.org ", "password": "Correct1!",
         })
         self.assertEqual(succeeded.status_code, 200)
+        identity_key = hashlib.sha256(b"login:identity:limit@example.org").hexdigest()
+        ip_key = hashlib.sha256(b"login:ip:testclient").hexdigest()
         db = connect(self.db_path)
         try:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM local_auth_attempts").fetchone()[0], 0)
+            keys = {row[0] for row in db.execute("SELECT key FROM local_auth_attempts").fetchall()}
+            self.assertNotIn(identity_key, keys)
+            self.assertIn(ip_key, keys)
         finally:
             db.close()
 
@@ -257,10 +263,20 @@ class LocalAuthTests(unittest.TestCase):
                 "current_password": "Temporary synthetic password 8!",
                 "new_password": "Temporary synthetic password 8!",
             }).status_code, 422)
-            self.assertEqual(admin.post("/auth/local/change-password", headers=admin_headers, json={
+            changed = admin.post("/auth/local/change-password", headers=admin_headers, json={
                 "current_password": "Temporary synthetic password 8!",
                 "new_password": "Replacement synthetic password 9!",
-            }).status_code, 204)
+            })
+            self.assertEqual(changed.status_code, 204)
+            rotated_csrf = changed.headers.get("x-csrf-token")
+            self.assertTrue(rotated_csrf)
+            self.assertNotEqual(rotated_csrf, admin_csrf)
+            # Pre-rotation CSRF token must be rejected after session rotation.
+            self.assertEqual(admin.post("/api/admin/users", headers=admin_headers, json={
+                "email": "stale-csrf@example.org", "display_name": "Stale CSRF",
+                "role": "ARCHIVE_OPERATOR", "temporary_password": "Temporary synthetic password 8!",
+            }).status_code, 403)
+            admin_headers = {**self.origin, "x-csrf-token": rotated_csrf}
             self.assertEqual(admin.get("/api/admin/users").status_code, 200)
             for target in (super_id, ids["ADMIN"]):
                 result = admin.patch(f"/api/admin/users/{target}", headers=admin_headers,

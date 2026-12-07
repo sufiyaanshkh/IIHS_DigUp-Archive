@@ -56,7 +56,11 @@ async def microsoft_start(request: Request, connection: sqlite3.Connection = Dep
 async def microsoft_callback(request: Request, connection: sqlite3.Connection = Depends(get_db)):
     settings = _settings(request)
     if not settings.entra_ready:
-        raise HTTPException(status_code=503, detail="Microsoft sign-in is not configured")
+        raise HTTPException(
+            status_code=503,
+            detail="Microsoft sign-in is not configured",
+            headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"},
+        )
     try:
         token = await _oauth(request).microsoft.authorize_access_token(request)
         claims = token.get("userinfo")
@@ -72,6 +76,8 @@ async def microsoft_callback(request: Request, connection: sqlite3.Connection = 
         redirect = RedirectResponse(f"{base}/archive", status_code=303)
         redirect.headers.append("set-cookie", cookie_header(cookie_value, settings,
                                                               max_age=settings.session_max_age))
+        redirect.headers["Cache-Control"] = "private, no-store"
+        redirect.headers["Referrer-Policy"] = "no-referrer"
         # Authlib's temporary state cookie is cleared by its flow middleware.
         return redirect
     except LoginRejected as exc:
@@ -85,14 +91,22 @@ async def microsoft_callback(request: Request, connection: sqlite3.Connection = 
         if reason not in {"tenant_mismatch", "ineligible_identity", "invalid_identity", "missing_profile_claims"}:
             reason = "oidc_callback_failed"
         audit_failure(request.app.state.db_path, reason, _request_id(request), connection=connection)
-    return _login_redirect(request, error="sign_in_failed")
+    failure_redirect = _login_redirect(request, error="sign_in_failed")
+    failure_redirect.headers["Cache-Control"] = "private, no-store"
+    failure_redirect.headers["Referrer-Policy"] = "no-referrer"
+    return failure_redirect
 
 
 @router.get("/session")
 def session_info(request: Request, response: Response, connection: sqlite3.Connection = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
     loaded = load_session(connection, request.cookies.get(SESSION_COOKIE))
     if loaded is None:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+        raise HTTPException(
+            status_code=401,
+            detail="Not authenticated",
+            headers={"Cache-Control": "private, no-store"},
+        )
     user, secret = loaded
     response.headers["X-CSRF-Token"] = csrf_token(secret)
     return {**{key: user[key] for key in ("id", "display_name", "email", "role", "status")},

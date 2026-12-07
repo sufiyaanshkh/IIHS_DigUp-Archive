@@ -61,7 +61,6 @@ class DirectoryBrowser:
         result = []
         with self._lock:
             self._expire()
-            self._volume_refs.clear()
             seen: set[str] = set()
             for root, forced_available in rows:
                 key = str(root.path)
@@ -86,6 +85,8 @@ class DirectoryBrowser:
                 else:
                     row.update({"capacity_bytes": None, "free_bytes": None})
                 result.append(row)
+            if len(self._volume_refs) > 2_000:
+                self._volume_refs = dict(list(self._volume_refs.items())[-1_500:])
         return result
 
     def issue_root_directory(self, path: Path, root: Path, label: str) -> str:

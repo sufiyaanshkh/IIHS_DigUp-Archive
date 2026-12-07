@@ -13,8 +13,31 @@ if (-not (Test-Path $BundlePath)) {
     exit 1
 }
 
-Write-Host "[1/3] Extracting auth.sqlite, faces.sqlite, key, and models into var\ ..."
-tar -xzf $BundlePath -C $Root
+Write-Host "[1/3] Validating and extracting auth.sqlite, faces.sqlite, key, and models into var\ ..."
+$TarEntries = & tar -tzf $BundlePath
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to list migration bundle contents (tar exit code $LASTEXITCODE)."
+    exit 1
+}
+foreach ($RawEntry in $TarEntries) {
+    $Entry = ($RawEntry -replace '\\', '/').Trim()
+    if (-not $Entry) { continue }
+    $EntryNoDot = $Entry -replace '^\./', ''
+    if (
+        $Entry.StartsWith("/") -or
+        $Entry -match '^[A-Za-z]:' -or
+        ($EntryNoDot -split '/') -contains '..' -or
+        -not ($EntryNoDot -eq 'var' -or $EntryNoDot.StartsWith('var/'))
+    ) {
+        Write-Error "Refusing to extract unsafe archive entry '$RawEntry'. All entries must be strictly relative under var/."
+        exit 1
+    }
+}
+& tar -xzf $BundlePath -C $Root
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Failed to extract migration bundle (tar exit code $LASTEXITCODE)."
+    exit 1
+}
 
 $KeyFile = Join-Path $Root "var\.local_faces_key"
 $EnvFile = Join-Path $Root ".env"
@@ -51,7 +74,18 @@ if (Test-Path $KeyFile) {
             $Out += "IIHS_NATIVE_FOLDER_PICKER=1"
         }
     }
-    Set-Content -Path $EnvFile -Value $Out -Encoding UTF8
+    $Text = ($Out -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($EnvFile, $Text, [System.Text.UTF8Encoding]::new($false))
+}
+
+$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+foreach ($SecretPath in @($EnvFile, $KeyFile)) {
+    if (Test-Path -LiteralPath $SecretPath -PathType Leaf) {
+        & icacls $SecretPath /inheritance:r /grant:r "${CurrentUser}:(R,W)" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not lock ACLs on $SecretPath via icacls (exit code $LASTEXITCODE)."
+        }
+    }
 }
 
 Write-Host "[3/3] Migration import complete!"

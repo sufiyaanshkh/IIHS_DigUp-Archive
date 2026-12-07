@@ -78,16 +78,17 @@ def create_local_user(
 def check_rate_limit(
     db: sqlite3.Connection,
     category: str,
-    client: str,
+    client: str | None = None,
     *,
     limit: int = 20,
     window_seconds: int = 900,
 ) -> bool:
-    key = hashlib.sha256(f"{category}:{client}".encode()).hexdigest()
+    raw_key = f"{category}:{client}" if client is not None else category
+    key = hashlib.sha256(raw_key.encode()).hexdigest()
     now = int(time.time())
     db.execute("BEGIN IMMEDIATE")
     try:
-        db.execute("DELETE FROM local_auth_attempts WHERE window_start < ?", (now - 900,))
+        db.execute("DELETE FROM local_auth_attempts WHERE window_start < ?", (now - window_seconds,))
         row = db.execute("SELECT attempts,window_start FROM local_auth_attempts WHERE key=?", (key,)).fetchone()
         if row and row["window_start"] > now - window_seconds:
             attempts = row["attempts"] + 1
@@ -120,7 +121,7 @@ def rate_limit_retry_after(
         row = db.execute("SELECT attempts,window_start FROM local_auth_attempts WHERE key=?", (key,)).fetchone()
         if row and row["window_start"] > now - window_seconds and row["attempts"] >= limit:
             retry_after.append(max(1, row["window_start"] + window_seconds - now))
-    return min(retry_after) if retry_after else None
+    return max(retry_after) if retry_after else None
 
 
 def record_auth_failure(
@@ -151,6 +152,12 @@ def record_auth_failure(
 
 def clear_auth_failures(
     db: sqlite3.Connection, category: str, client_ip: str, identity: str | None = None,
+    *, clear_ip: bool = True,
 ) -> None:
-    db.executemany("DELETE FROM local_auth_attempts WHERE key=?",
-                   ((key,) for key in _rate_limit_keys(category, client_ip, identity)))
+    keys: list[str] = []
+    if clear_ip:
+        keys.append(hashlib.sha256(f"{category}:ip:{client_ip}".encode()).hexdigest())
+    if identity:
+        keys.append(hashlib.sha256(f"{category}:identity:{identity}".encode()).hexdigest())
+    if keys:
+        db.executemany("DELETE FROM local_auth_attempts WHERE key=?", ((key,) for key in keys))

@@ -171,8 +171,17 @@ def create_app(
                 await face_service.close()
             await archive_engine.close()
 
-    application = FastAPI(title="IIHS Media Archive API", lifespan=lifespan)
-    logging.getLogger("uvicorn.access").addFilter(CallbackQueryRedactionFilter())
+    is_production = config.environment == "production"
+    application = FastAPI(
+        title="IIHS Media Archive API",
+        lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
+    )
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, CallbackQueryRedactionFilter) for f in access_logger.filters):
+        access_logger.addFilter(CallbackQueryRedactionFilter())
     application.state.settings = config
     application.state.db_path = db_path
     application.state.oauth = None
@@ -202,6 +211,8 @@ def create_app(
             return JSONResponse({"detail": "Invalid request"}, status_code=422)
         return await request_validation_exception_handler(request, exc)
 
+    application.add_middleware(OIDCFlowSessionMiddleware, settings=config, db_path=db_path)
+
     @application.middleware("http")
     async def request_id(request: Request, call_next):
         request_id_value = str(uuid.uuid4())
@@ -215,9 +226,10 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         response.headers["X-Request-ID"] = request_id_value
+        if request.url.path == "/api/admin" or request.url.path.startswith("/api/admin/"):
+            response.headers.setdefault("Cache-Control", "private, no-store")
         return response
 
-    application.add_middleware(OIDCFlowSessionMiddleware, settings=config, db_path=db_path)
     return application
 
 

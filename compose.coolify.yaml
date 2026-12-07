@@ -8,6 +8,10 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     # Internal-only service: NEVER publish host ports or attach a public Coolify domain.
     # All browser traffic enters through `frontend`, which proxies /api/*, /auth/*, and /healthz.
     expose:
@@ -17,7 +21,7 @@ services:
       IIHS_PUBLIC_ORIGIN: ${IIHS_PUBLIC_ORIGIN:-}
       IIHS_ALLOWED_ORIGINS: ${IIHS_ALLOWED_ORIGINS:-}
       IIHS_TRUSTED_PROXIES: ${IIHS_TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       IIHS_NATIVE_FOLDER_PICKER: ${IIHS_NATIVE_FOLDER_PICKER:-0}
       IIHS_DEMO_REGISTRATION_ALLOWED: ${IIHS_DEMO_REGISTRATION_ALLOWED:-0}
       IIHS_SESSION_MAX_AGE_SECONDS: ${IIHS_SESSION_MAX_AGE_SECONDS:-43200}
@@ -81,6 +85,10 @@ services:
         NEXT_PUBLIC_FEEDBACK_URL: ${NEXT_PUBLIC_FEEDBACK_URL:-}
         NEXT_PUBLIC_BUILD_VERSION: ${NEXT_PUBLIC_BUILD_VERSION:-}
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     depends_on:
       backend:
         condition: service_healthy

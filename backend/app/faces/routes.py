@@ -179,10 +179,12 @@ def create_router(service: FaceService) -> APIRouter:
         dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))],
     )
     def media_scan_status(
+        request: Request,
         actor: AuthenticatedSession = Depends(
             require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")
         ),
     ) -> dict:
+        record_read(request, actor, "media_scan.status_viewed")
         return service.scan_status()
 
     @router.get(
@@ -282,7 +284,7 @@ def create_router(service: FaceService) -> APIRouter:
                 request_id=getattr(request.state, "request_id", None),
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
         except ReviewConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except EnrollmentUnavailable as exc:
@@ -375,7 +377,7 @@ def create_router(service: FaceService) -> APIRouter:
                 rescan_all=body.rescan_all,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
         except ScanConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ScanUnavailable as exc:
@@ -427,10 +429,10 @@ def create_router(service: FaceService) -> APIRouter:
         except EnrollmentUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @router.get("/enrollment/active", dependencies=[Depends(require_enabled_for("SUPER_ADMIN", "ADMIN", "REVIEWER"))])
+    @router.get("/enrollment/active", dependencies=[Depends(require_enabled_for(*_ADMIN))])
     def read_active_enrollment(
         request: Request,
-        actor: AuthenticatedSession = Depends(require_roles("SUPER_ADMIN", "ADMIN", "REVIEWER")),
+        actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
     ) -> dict:
         record_read(request, actor, "enrollment.active.viewed")
         return {"job": service.latest_enrollment_job(actor.user_id)}
@@ -481,7 +483,7 @@ def create_router(service: FaceService) -> APIRouter:
                 pass
             return applied
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
         except EnrollmentConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except EnrollmentError as exc:
@@ -571,7 +573,7 @@ def create_router(service: FaceService) -> APIRouter:
                 changes=changes,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
         except EnrollmentError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except sqlite3.IntegrityError as exc:
@@ -595,7 +597,7 @@ def create_router(service: FaceService) -> APIRouter:
                 request_id=getattr(request.state, "request_id", None),
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
         except EnrollmentError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"deleted": True}
@@ -636,6 +638,7 @@ def create_router(service: FaceService) -> APIRouter:
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
         _csrf: None = Depends(require_csrf),
     ) -> dict:
+        record_read(request, actor, "face_retention.purge_requested")
         try:
             return await asyncio.to_thread(
                 service.run_retention_purge,
@@ -655,7 +658,6 @@ def create_router(service: FaceService) -> APIRouter:
         actor: AuthenticatedSession = Depends(require_roles(*_ADMIN)),
         _csrf: None = Depends(require_csrf),
     ) -> dict:
-        audit_action(request, actor, "faces.reset")
         try:
             return await service.reset_face_data(
                 actor_user_id=actor.user_id,

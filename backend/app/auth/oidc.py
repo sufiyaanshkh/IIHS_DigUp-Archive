@@ -70,8 +70,9 @@ class OIDCFlowSessionMiddleware:
             flow_cookie_name = FLOW_COOKIE_PREFIX + callback_state
         else:
             flow_cookie_name = ""
-        headers = dict(scope.get("headers", []))
-        cookie_header = headers.get(b"cookie", b"").decode("latin1")
+        cookie_header = b"; ".join(
+            value for name, value in scope.get("headers", []) if name == b"cookie"
+        ).decode("latin1")
         cookies = {part.strip().split("=", 1)[0]: part.strip().split("=", 1)[1]
                    for part in cookie_header.split(";") if "=" in part}
         flow_secret = cookies.get(flow_cookie_name) if flow_cookie_name else None
@@ -109,7 +110,7 @@ class OIDCFlowSessionMiddleware:
                 else:
                     response_cookie_name = flow_cookie_name
                 connection.execute("DELETE FROM oidc_flow_sessions WHERE expires_at <= ?", (iso_now(),))
-                if session:
+                if is_start and session:
                     now = utc_now()
                     connection.execute(
                         "INSERT INTO oidc_flow_sessions(flow_secret_hash, flow_data, created_at, expires_at) "
@@ -122,7 +123,7 @@ class OIDCFlowSessionMiddleware:
                 else:
                     connection.execute("DELETE FROM oidc_flow_sessions WHERE flow_secret_hash=?", (flow_hash,))
                 response_headers = list(message.get("headers", []))
-                if session and response_cookie_name:
+                if is_start and session and response_cookie_name:
                     cookie = (f"{response_cookie_name}={flow_secret}; Path=/; Max-Age={FLOW_TTL_SECONDS}; "
                               f"HttpOnly; SameSite=Lax" + ("; Secure" if self.settings.cookie_secure else ""))
                 elif response_cookie_name:
@@ -135,6 +136,13 @@ class OIDCFlowSessionMiddleware:
 
         try:
             await self.app(scope, receive, send_with_flow)
+        except Exception:
+            if not is_start and not response_started:
+                try:
+                    connection.execute("DELETE FROM oidc_flow_sessions WHERE flow_secret_hash=?", (flow_hash,))
+                except Exception:
+                    pass
+            raise
         finally:
             connection.close()
             scope["state"].pop("auth_db", None)

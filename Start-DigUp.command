@@ -10,8 +10,10 @@ echo "  IIHS Media Archive - Starting Locally"
 echo "============================================"
 
 if [[ ! -f ".env" ]]; then
-  cp deploy/.env.example .env
-  python3 -c '
+  (
+    umask 077
+    cp deploy/.env.example .env
+    python3 -c '
 import base64, os, pathlib
 p = pathlib.Path(".env")
 text = p.read_text(encoding="utf-8")
@@ -34,6 +36,7 @@ if "IIHS_FACES_KEY=" not in text:
 p.write_text(text, encoding="utf-8")
 os.chmod(p, 0o600)
 '
+  )
 fi
 
 set -a
@@ -49,14 +52,14 @@ mkdir -p "$ROOT/var/logs"
 echo "[1/3] Starting FastAPI backend on 127.0.0.1:8000 ..."
 (
   cd "$ROOT/backend"
-  .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 >>"$ROOT/var/logs/backend.log" 2>&1
+  exec .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 >>"$ROOT/var/logs/backend.log" 2>&1
 ) &
 echo $! >"$ROOT/var/logs/backend.pid"
 
 echo "[2/3] Starting Next.js frontend on 127.0.0.1:3000 ..."
 (
   cd "$ROOT/frontend"
-  npm run start -- -H 127.0.0.1 -p 3000 >>"$ROOT/var/logs/frontend.log" 2>&1
+  exec npm run start -- -H 127.0.0.1 -p 3000 >>"$ROOT/var/logs/frontend.log" 2>&1
 ) &
 echo $! >"$ROOT/var/logs/frontend.pid"
 

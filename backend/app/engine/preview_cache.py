@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
+import threading
 import uuid
 from pathlib import Path
 
 from app.core.engine_config import PROJECT_ROOT
 
 ALLOWED_PREVIEW_PIXELS = frozenset({320, 640, 1024, 2048})
+_EVICT_LOCK = threading.Lock()
 
 
 class PreviewCache:
@@ -25,6 +28,7 @@ class PreviewCache:
         except ValueError:
             mb = 256
         self.max_bytes = max_bytes if max_bytes is not None else mb * 1024 * 1024
+        self._evict_lock = _EVICT_LOCK
 
     def _ensure_dir(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -75,23 +79,30 @@ class PreviewCache:
         return target
 
     def _evict_if_needed(self) -> None:
-        try:
-            entries = [
-                (p.stat().st_mtime, p.stat().st_size, p)
-                for p in self.cache_dir.iterdir()
-                if p.is_file() and p.suffix == ".jpg"
-            ]
-        except OSError:
-            return
-        total = sum(size for _, size, _ in entries)
-        if total <= self.max_bytes:
-            return
-        entries.sort(key=lambda item: item[0])
-        for _, size, path in entries:
-            if total <= self.max_bytes:
-                break
+        with self._evict_lock:
             try:
-                path.unlink(missing_ok=True)
-                total -= size
+                entries: list[tuple[float, int, Path]] = []
+                for p in self.cache_dir.iterdir():
+                    if p.suffix != ".jpg":
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    entries.append((st.st_mtime, st.st_size, p))
             except OSError:
-                pass
+                return
+            total = sum(size for _, size, _ in entries)
+            if total <= self.max_bytes:
+                return
+            entries.sort(key=lambda item: item[0])
+            for _, size, path in entries:
+                if total <= self.max_bytes:
+                    break
+                try:
+                    path.unlink(missing_ok=True)
+                    total -= size
+                except OSError:
+                    pass

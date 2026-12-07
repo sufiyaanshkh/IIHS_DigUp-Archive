@@ -13,10 +13,10 @@ from app.auth.authorization import (
 )
 from app.auth.database import get_db
 from app.auth.local import (
-    clear_auth_failures, create_local_user, hash_password, normalize_email,
-    rate_limit_retry_after, record_auth_failure, verify_password,
+    check_rate_limit, clear_auth_failures, create_local_user, hash_password,
+    normalize_email, rate_limit_retry_after, record_auth_failure, verify_password,
 )
-from app.auth.sessions import audit, cookie_header, create_session, utc_iso
+from app.auth.sessions import audit, cookie_header, create_session, csrf_token, utc_iso
 
 router = APIRouter(prefix="/auth/local")
 
@@ -54,18 +54,26 @@ def _client_ip(request: Request) -> str:
     networks = tuple(ipaddress.ip_network(value) for value in request.app.state.settings.trusted_proxies)
     if not any(peer_ip in network for network in networks):
         return peer_ip.compressed
-    forwarded = request.headers.get("x-forwarded-for", "")
-    try:
-        chain = [ipaddress.ip_address(value.strip()) for value in forwarded.split(",") if value.strip()]
-    except ValueError:
+    forwarded_headers = request.headers.getlist("x-forwarded-for")
+    tokens = [
+        token.strip()
+        for header_value in forwarded_headers
+        for token in header_value.split(",")
+        if token.strip()
+    ]
+    if not tokens:
         return peer_ip.compressed
-    if not chain:
-        return peer_ip.compressed
-    for candidate in reversed([*chain, peer_ip]):
+    last_valid: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    for token in reversed(tokens):
+        try:
+            candidate = ipaddress.ip_address(token)
+        except ValueError:
+            return peer_ip.compressed
+        last_valid = candidate
         if any(candidate in network for network in networks):
             continue
         return candidate.compressed
-    return chain[0].compressed
+    return last_valid.compressed if last_valid is not None else peer_ip.compressed
 
 
 def _limit(db: sqlite3.Connection, request: Request, category: str, identity: str | None = None) -> str:
@@ -92,9 +100,20 @@ def registration_status(request: Request, db: sqlite3.Connection = Depends(get_d
 @router.post("/register", status_code=201)
 def register(body: RegisterBody, request: Request, db: sqlite3.Connection = Depends(get_db)):
     _origin(request)
+    if not request.app.state.settings.demo_registration_allowed:
+        raise HTTPException(status_code=403, detail="Registration is not enabled")
+    enabled = db.execute("SELECT registration_enabled FROM auth_configuration WHERE id=1").fetchone()[0]
+    if not enabled:
+        raise HTTPException(status_code=403, detail="Registration is not enabled")
+    client_ip = _client_ip(request)
+    if not check_rate_limit(db, f"register:ip:{client_ip}", limit=20, window_seconds=900):
+        retry_after = rate_limit_retry_after(db, "register", client_ip, limit=20, window_seconds=900) or 900
+        raise HTTPException(
+            status_code=429, detail="Too many attempts; try again later",
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
         normalized_email = normalize_email(body.email)
-        client_ip = _limit(db, request, "register")
         password_hash = hash_password(body.password)
         db.execute("BEGIN IMMEDIATE")
         enabled = db.execute("SELECT registration_enabled FROM auth_configuration WHERE id=1").fetchone()[0]
@@ -105,11 +124,9 @@ def register(body: RegisterBody, request: Request, db: sqlite3.Connection = Depe
             create_local_user(db, email=normalized_email, display_name=body.display_name, password_hash=password_hash,
                               role="EMPLOYEE", must_change_password=False, actor=None,
                               request_id=request.state.request_id, pending_approval=True)
-            clear_auth_failures(db, "register", client_ip)
             db.commit()
         except sqlite3.IntegrityError:
             db.rollback()
-            _failure(db, "register", client_ip, None)
         return {"message": "If eligible, the account request is awaiting administrator review."}
     except ValueError as exc:
         if db.in_transaction:
@@ -146,7 +163,7 @@ def login(body: LoginBody, request: Request, response: Response, db: sqlite3.Con
             _failure(db, "login", client_ip, email or None)
             raise HTTPException(status_code=401, detail="Invalid email or password")
         cookie = create_session(db, row["user_id"], request.app.state.settings)
-        clear_auth_failures(db, "login", client_ip, email or None)
+        clear_auth_failures(db, "login", client_ip, email or None, clear_ip=False)
         db.execute("UPDATE users SET last_login_at=? WHERE id=?", (utc_iso(), row["user_id"]))
         audit(db, "authentication.succeeded", "SUCCESS", actor=row["user_id"], target=row["user_id"],
               reason="local_password", request_id=request.state.request_id)
@@ -187,14 +204,24 @@ def change_password(
         if changed.rowcount != 1:
             db.rollback()
             raise HTTPException(status_code=409, detail="Password changed concurrently; sign in again")
-        db.execute("UPDATE sessions SET revoked_at=?,revoked_by=?,revocation_reason='password_changed' "
-                   "WHERE user_id=? AND id!=? AND revoked_at IS NULL",
-                   (utc_iso(), session.user_id, session.user_id, session.session_id))
+        db.execute(
+            "UPDATE sessions SET revoked_at=?,revoked_by=?,revocation_reason='password_changed' "
+            "WHERE user_id=? AND revoked_at IS NULL",
+            (utc_iso(), session.user_id, session.user_id),
+        )
+        new_cookie = create_session(db, session.user_id, request.app.state.settings)
         clear_auth_failures(db, "change-password", client_ip, session.email)
         audit(db, "password.changed", "SUCCESS", actor=session.user_id, target=session.user_id,
               request_id=request.state.request_id)
         db.commit()
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError):
         db.rollback()
         raise
-    return Response(status_code=204)
+    _, new_secret = new_cookie.split(".", 1)
+    result = Response(status_code=204)
+    result.headers.append("set-cookie", cookie_header(
+        new_cookie, request.app.state.settings, max_age=request.app.state.settings.session_max_age,
+    ))
+    result.headers["X-CSRF-Token"] = csrf_token(new_secret)
+    result.headers["Cache-Control"] = "private, no-store"
+    return result

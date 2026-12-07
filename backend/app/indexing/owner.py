@@ -10,6 +10,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from app.core.engine_config import PROJECT_ROOT, EngineSettings
 
@@ -40,10 +41,14 @@ def guarded_indexing_enabled() -> bool:
     return os.getenv("IIHS_GUARDED_INDEXING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _sqlite_ro_uri(path: Path) -> str:
+    return f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
+
+
 def _read_index_file_count(index_path: Path) -> int | None:
     if not index_path.is_file():
         return None
-    conn = sqlite3.connect(f"file:{index_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(_sqlite_ro_uri(index_path), uri=True)
     try:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != 5:
@@ -57,30 +62,61 @@ def _read_index_file_count(index_path: Path) -> int | None:
 def _sqlite_backup(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".tmp")
-    src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
-    dst_conn = sqlite3.connect(tmp)
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
     try:
+        src_conn = sqlite3.connect(_sqlite_ro_uri(src), uri=True)
+        version = int(src_conn.execute("PRAGMA user_version").fetchone()[0])
+        if version != 5:
+            raise IndexSnapshotError(f"Unsupported DigUp index schema version: {version} (expected 5)")
+        dst_conn = sqlite3.connect(tmp)
         src_conn.backup(dst_conn)
+    except Exception:
+        if dst_conn is not None:
+            dst_conn.close()
+            dst_conn = None
+        tmp.unlink(missing_ok=True)
+        raise
     finally:
-        dst_conn.close()
-        src_conn.close()
-    os.replace(tmp, dst)
+        if dst_conn is not None:
+            dst_conn.close()
+        if src_conn is not None:
+            src_conn.close()
+    try:
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _sqlite_restore(snapshot: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".restore.tmp")
-    src_conn = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
-    dst_conn = sqlite3.connect(tmp)
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
     try:
+        src_conn = sqlite3.connect(_sqlite_ro_uri(snapshot), uri=True)
+        dst_conn = sqlite3.connect(tmp)
         src_conn.backup(dst_conn)
+    except Exception:
+        if dst_conn is not None:
+            dst_conn.close()
+            dst_conn = None
+        tmp.unlink(missing_ok=True)
+        raise
     finally:
-        dst_conn.close()
-        src_conn.close()
+        if dst_conn is not None:
+            dst_conn.close()
+        if src_conn is not None:
+            src_conn.close()
     for suffix in ("-wal", "-shm"):
         sidecar = Path(str(target) + suffix)
         sidecar.unlink(missing_ok=True)
-    os.replace(tmp, target)
+    try:
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class GuardedIndexOwner:
@@ -97,11 +133,13 @@ class GuardedIndexOwner:
         lock_path: Path | None = None,
         snapshot_dir: Path | None = None,
         after_sync: Callable[[], Awaitable[None]] | None = None,
+        on_rollback: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
         self.lock_path = lock_path or (PROJECT_ROOT / "var" / "index.owner.lock")
         self.snapshot_dir = snapshot_dir or (PROJECT_ROOT / "var" / "index_snapshots")
         self.after_sync = after_sync
+        self.on_rollback = on_rollback
         self._process: asyncio.subprocess.Process | None = None
         self._stop_requested = False
 
@@ -228,6 +266,30 @@ class GuardedIndexOwner:
             except OSError:
                 pass
 
+    async def set_backfill(self, enabled: bool) -> bool:
+        proc = self._process
+        if proc is None or proc.returncode is not None or proc.stdin is None:
+            return False
+        proc.stdin.write(b"backfill on\n" if enabled else b"backfill off\n")
+        await proc.stdin.drain()
+        return True
+
+    def terminate(self) -> None:
+        proc = self._process
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+
+    def kill(self) -> None:
+        proc = self._process
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
     async def run_sync(
         self,
         *,
@@ -277,10 +339,15 @@ class GuardedIndexOwner:
                             on_event(event)
                         ev_type = event.get("event")
                         if ev_type == "file" and event.get("state") in {"failed", "error"}:
+                            from app.engine.supervisor import _safe_event_text
+
                             failed_files.append(
                                 {
                                     "name": Path(str(event.get("path", ""))).name or "unknown",
-                                    "note": str(event.get("note", "failed"))[:300],
+                                    "note": _safe_event_text(
+                                        str(event.get("note", "failed")),
+                                        self.settings,
+                                    ),
                                 }
                             )
                         if ev_type in {"missing", "unreadable"} or (
@@ -312,13 +379,16 @@ class GuardedIndexOwner:
             if loss_exceeded or missing_or_unreadable_seen:
                 for name, snap in snapshots.items():
                     _sqlite_restore(snap, self.settings.index_dir / name)
-                return {
+                rollback_result = {
                     "state": "NEEDS_REVIEW",
                     "error": "Safety guard restored the previous index snapshot because more than 5% of files disappeared or a folder became unreadable.",
                     "before_count": before_count,
                     "after_count": after_count,
                     "failed_files": failed_files,
                 }
+                if self.on_rollback is not None:
+                    await self.on_rollback()
+                return rollback_result
 
         if self.after_sync is not None and not self._stop_requested:
             await self.after_sync()

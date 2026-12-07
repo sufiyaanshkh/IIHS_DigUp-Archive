@@ -542,6 +542,7 @@ class FaceService:
         )
         former_purged = 0
         review_purged = 0
+        hard_negatives_purged = 0
         with connect(self.config) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -565,7 +566,8 @@ class FaceService:
                 if review_cutoff is not None:
                     detections = connection.execute(
                         "SELECT d.id,d.person_id FROM detections d "
-                        "WHERE d.status='review' AND d.created_at<=? ORDER BY d.created_at,d.id",
+                        "WHERE d.status IN ('review','rejected') AND d.created_at<=? "
+                        "ORDER BY d.created_at,d.id",
                         (review_cutoff,),
                     ).fetchall()
                     for detection in detections:
@@ -581,9 +583,15 @@ class FaceService:
                             details={"detection_id": detection["id"], "retention_days": review_days},
                         )
                         review_purged += 1
+                    cursor = connection.execute(
+                        "DELETE FROM face_hard_negatives WHERE created_at<=?",
+                        (review_cutoff,),
+                    )
+                    hard_negatives_purged = max(0, int(cursor.rowcount or 0))
                 result = {
                     "former_people_purged": former_purged,
                     "review_detections_purged": review_purged,
+                    "hard_negatives_purged": hard_negatives_purged,
                     "completed_at": _utc_now(),
                 }
                 connection.execute(
@@ -600,6 +608,7 @@ class FaceService:
                     details={
                         "former_people_purged": former_purged,
                         "review_detections_purged": review_purged,
+                        "hard_negatives_purged": hard_negatives_purged,
                     },
                 )
                 connection.commit()
@@ -617,7 +626,7 @@ class FaceService:
         """Clear all enrolled people, embeddings, and scan detections while keeping faces enabled."""
         await self._stop_scan_for_purge()
         for job in list(self._jobs.values()):
-            job.cancelled.set()
+            job.cancel_event.set()
             if job.task is not None and not job.task.done():
                 job.task.cancel()
                 await asyncio.gather(job.task, return_exceptions=True)
@@ -837,7 +846,7 @@ class FaceService:
                 if not detection_count:
                     raise KeyError("Person match was not found")
                 connection.execute(
-                    "UPDATE detections SET status='rejected',reviewed_by=? "
+                    "UPDATE detections SET status='rejected',reviewed_by=?,embedding=NULL "
                     "WHERE person_id=? AND status IN ('auto','confirmed') AND media_id IN ("
                     "SELECT m.id FROM media_files m WHERE m.root_id=? AND m.relative_path=? "
                     "AND m.size=? AND m.mtime_ns=? AND m.status='done')",
@@ -1441,8 +1450,14 @@ class FaceService:
         if not self._jobs:
             return None
         for job in reversed(list(self._jobs.values())):
-            if job.actor_user_id == actor_user_id or job.state in {"queued", "running", "ready"}:
+            if job.actor_user_id == actor_user_id:
                 return self._job_public(job)
+            if job.state in {"queued", "running", "ready"}:
+                return {
+                    "state": job.state,
+                    "total_files": job.total,
+                    "processed_files": job.done,
+                }
         return None
 
     def get_job(self, job_id: str, actor_user_id: str) -> dict | None:
@@ -1760,6 +1775,7 @@ class FaceService:
         }
         job.apply_result = result
         job.state = "applied"
+        job.prepared = None
         return result
 
     @staticmethod
@@ -2009,7 +2025,7 @@ class FaceService:
                     )
                     excess = connection.execute(
                         "SELECT id FROM face_hard_negatives WHERE person_id=? AND id<>? "
-                        "ORDER BY created_at,id LIMIT -1 OFFSET 99",
+                        "ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET 99",
                         (proposed_person_id, negative_id),
                     ).fetchall()
                     if excess:
@@ -2039,7 +2055,7 @@ class FaceService:
                     else "confirmed" if action == "confirm" else "rejected"
                 )
                 connection.execute(
-                    "UPDATE detections SET person_id=?,status=?,reviewed_by=? WHERE id=?",
+                    "UPDATE detections SET person_id=?,status=?,reviewed_by=?,embedding=NULL WHERE id=?",
                     (
                         proposed_person_id if action == "reject" else target_person_id,
                         detection_status,

@@ -235,12 +235,14 @@ class FacesAutoPipelineTests(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_enrollment_supports_raw_and_large_hd_portraits(self) -> None:
+        from app.faces.enrollment import _MAX_RAW_PHOTO_BYTES
         from app.faces.scanner import _MAX_IMAGE_BYTES
 
         for ext in (".cr2", ".cr3", ".nef", ".arw", ".dng", ".tif", ".tiff"):
             self.assertIn(ext, _IMAGE_EXTENSIONS)
-        self.assertGreaterEqual(_MAX_PHOTO_BYTES, 10 * 1024 * 1024 * 1024)
-        self.assertGreaterEqual(_MAX_IMAGE_BYTES, 10 * 1024 * 1024 * 1024)
+        self.assertEqual(_MAX_PHOTO_BYTES, 128 * 1024 * 1024)
+        self.assertEqual(_MAX_IMAGE_BYTES, 128 * 1024 * 1024)
+        self.assertGreaterEqual(_MAX_RAW_PHOTO_BYTES, 10 * 1024 * 1024 * 1024)
 
     def test_download_models_arcface_l_extracts_only_detector_and_recognizer(self) -> None:
         import hashlib

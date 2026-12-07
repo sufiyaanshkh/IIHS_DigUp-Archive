@@ -26,7 +26,14 @@ backups/
 **/node_modules
 frontend/.next
 frontend/out
+frontend/screenshots
 backend/.venv
+backend/tests
+backend/engine/DigUp/.build
+backend/engine/DigUp/Vendor
+.agents
+docs
+skills-lock.json
 **/__pycache__
 **/*.pyc
 **/*.pyo

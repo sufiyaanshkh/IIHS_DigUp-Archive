@@ -3,6 +3,7 @@
 # into a single private archive for migrating to the Windows workstation.
 # NEVER commit the generated archive to git!
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_FILE="${1:-${ROOT_DIR}/iihs-migration-bundle.tar.gz}"

@@ -89,11 +89,14 @@ def _download_archive_models(
     model_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     zip_fd, zip_temp_name = tempfile.mkstemp(prefix=".face-archive-", suffix=".zip", dir=model_dir)
     zip_temp_path = Path(zip_temp_name)
+    zip_fd_owned = True
     try:
         os.fchmod(zip_fd, 0o600)
         digest = hashlib.sha256()
         written = 0
-        with os.fdopen(zip_fd, "wb") as output, opener(archive["url"], timeout=120) as response:
+        zip_output = os.fdopen(zip_fd, "wb")
+        zip_fd_owned = False
+        with zip_output as output, opener(archive["url"], timeout=120) as response:
             while chunk := response.read(1024 * 1024):
                 written += len(chunk)
                 if written > archive["size"]:
@@ -123,9 +126,12 @@ def _download_archive_models(
                 out_temp_path = Path(out_temp_name)
                 file_digest = hashlib.sha256()
                 file_written = 0
+                out_fd_owned = True
                 try:
                     os.fchmod(out_fd, 0o600)
-                    with os.fdopen(out_fd, "wb") as out_handle, zf.open(info, "r") as src_handle:
+                    out_file = os.fdopen(out_fd, "wb")
+                    out_fd_owned = False
+                    with out_file as out_handle, zf.open(info, "r") as src_handle:
                         while chunk := src_handle.read(1024 * 1024):
                             file_written += len(chunk)
                             if file_written > spec["size"]:
@@ -141,12 +147,22 @@ def _download_archive_models(
                     os.replace(out_temp_path, destination)
                     extracted[basename] = destination
                 except Exception:
+                    if out_fd_owned:
+                        try:
+                            os.close(out_fd)
+                        except OSError:
+                            pass
                     out_temp_path.unlink(missing_ok=True)
                     raise
         if len(extracted) != 2:
             raise ModelDownloadError("Model archive is missing required detector or recognizer files")
         return extracted[loaded["detector"]["filename"]], extracted[loaded["recognizer"]["filename"]]
     finally:
+        if zip_fd_owned:
+            try:
+                os.close(zip_fd)
+            except OSError:
+                pass
         zip_temp_path.unlink(missing_ok=True)
 
 
@@ -169,9 +185,12 @@ def download_models(
         temporary_path = Path(temporary_name)
         digest = hashlib.sha256()
         written = 0
+        fd_owned = True
         try:
             os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "wb") as output, opener(model["url"], timeout=60) as response:
+            output_file = os.fdopen(descriptor, "wb")
+            fd_owned = False
+            with output_file as output, opener(model["url"], timeout=60) as response:
                 while chunk := response.read(1024 * 1024):
                     written += len(chunk)
                     if written > model["size"]:
@@ -185,10 +204,11 @@ def download_models(
             os.replace(temporary_path, destination)
             paths.append(destination)
         except Exception:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
+            if fd_owned:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             temporary_path.unlink(missing_ok=True)
             raise
     return paths[0], paths[1]

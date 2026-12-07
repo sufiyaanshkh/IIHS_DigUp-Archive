@@ -19,17 +19,18 @@ def _subfolder_fingerprint(folder: Path) -> tuple[int, int] | None:
     max_mtime_ns = 0
     try:
         max_mtime_ns = folder.stat().st_mtime_ns
-        for entry in os.scandir(folder):
-            if entry.name.startswith("."):
-                continue
-            try:
-                if entry.is_file(follow_symlinks=False):
-                    st = entry.stat(follow_symlinks=False)
-                    file_count += 1
-                    if st.st_mtime_ns > max_mtime_ns:
-                        max_mtime_ns = st.st_mtime_ns
-            except OSError:
-                continue
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        file_count += 1
+                        if st.st_mtime_ns > max_mtime_ns:
+                            max_mtime_ns = st.st_mtime_ns
+                except OSError:
+                    continue
     except OSError:
         return None
     return (file_count, max_mtime_ns)
@@ -54,7 +55,9 @@ class EnrollmentWatcher:
             return {}
         result: dict[Path, tuple[int, int]] = {}
         try:
-            for entry in sorted(os.scandir(root), key=lambda e: e.name.casefold()):
+            with os.scandir(root) as entries:
+                ordered = sorted(entries, key=lambda e: e.name.casefold())
+            for entry in ordered:
                 if entry.name.startswith(".") or entry.name in _IGNORED_DIRS:
                     continue
                 if entry.is_dir(follow_symlinks=False):

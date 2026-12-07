@@ -242,12 +242,14 @@ class IndexJob:
         "an incomplete crawl could remove indexed records."
     )
 
-    def __init__(self, settings: EngineSettings, *, after_sync=None):
+    def __init__(self, settings: EngineSettings, *, after_sync=None, on_rollback=None):
         self.settings = settings
         self.after_sync = after_sync
+        self.on_rollback = on_rollback
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._process: asyncio.subprocess.Process | None = None
+        self._guarded_owner: Any = None
         self._stop_requested = False
         self._state: dict[str, Any] = {"state": "idle", "job_id": None, "events": []}
 
@@ -260,7 +262,11 @@ class IndexJob:
             if not guarded_indexing_enabled():
                 raise DigUpConflict(self.SYNC_UNAVAILABLE)
             self._stop_requested = False
-            owner = GuardedIndexOwner(self.settings, after_sync=self.after_sync)
+            owner = GuardedIndexOwner(
+                self.settings,
+                after_sync=self.after_sync,
+                on_rollback=self.on_rollback,
+            )
             self._guarded_owner = owner
             self._state = {
                 "state": "starting",
@@ -278,12 +284,19 @@ class IndexJob:
         try:
             result = await owner.run_sync(on_event=self._record)
             self._state["state"] = result.get("state", "completed")
-            self._state["failed_files"] = result.get("failed_files", [])
+            self._state["failed_files"] = [
+                {
+                    "name": Path(str(item.get("name", ""))).name or "unknown",
+                    "note": _safe_event_text(str(item.get("note", "failed")), self.settings),
+                }
+                for item in result.get("failed_files", [])
+                if isinstance(item, dict)
+            ]
             if result.get("error"):
-                self._state["error"] = result["error"]
+                self._state["error"] = _safe_event_text(str(result["error"]), self.settings)
         except Exception as exc:
             self._state["state"] = "failed"
-            self._state["error"] = str(exc)[:300]
+            self._state["error"] = _safe_event_text(str(exc), self.settings) or "Indexing failed"
         finally:
             self._state["finished_at"] = time.time()
             self._guarded_owner = None
@@ -402,9 +415,20 @@ class IndexJob:
 
     async def set_backfill(self, enabled: bool) -> dict[str, Any]:
         async with self._lock:
+            if not self._task or self._task.done() or self._stop_requested:
+                raise DigUpConflict("An active indexing job is required to change backfill")
+            owner = self._guarded_owner
+            if owner is not None:
+                try:
+                    sent = await owner.set_backfill(enabled)
+                except (BrokenPipeError, ConnectionError, OSError) as exc:
+                    raise DigUpUnavailable("Could not send the backfill command to DigUp") from exc
+                if not sent:
+                    raise DigUpConflict("An active indexing job is required to change backfill")
+                self._state["backfill_requested"] = enabled
+                return self.snapshot()
             process = self._process
-            if (not self._task or self._task.done() or self._stop_requested or
-                    process is None or process.returncode is not None or process.stdin is None):
+            if process is None or process.returncode is not None or process.stdin is None:
                 raise DigUpConflict("An active indexing job is required to change backfill")
             try:
                 process.stdin.write(b"backfill on\n" if enabled else b"backfill off\n")
@@ -439,11 +463,15 @@ class IndexJob:
             try:
                 await asyncio.wait_for(self._task, timeout=10)
             except asyncio.TimeoutError:
+                if self._guarded_owner is not None:
+                    self._guarded_owner.terminate()
                 if self._process:
                     self._process.terminate()
                 try:
                     await asyncio.wait_for(self._task, timeout=3)
                 except asyncio.TimeoutError:
+                    if self._guarded_owner is not None:
+                        self._guarded_owner.kill()
                     if self._process:
                         self._process.kill()
 
@@ -452,7 +480,11 @@ class DigUpAdapter:
     def __init__(self, settings: EngineSettings, *, handle_db_path: Path | str | None = None):
         self.settings = settings
         self.search_process = SearchProcess(settings)
-        self.index_job = IndexJob(settings, after_sync=self._reload_search)
+        self.index_job = IndexJob(
+            settings,
+            after_sync=self._reload_search,
+            on_rollback=self._reload_search,
+        )
         self._handles = MediaHandleStore(handle_db_path)
         self.index_generation = 0
 

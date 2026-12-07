@@ -35,6 +35,13 @@ if ($Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
     exit 1
 }
 
+if ($Username) {
+    if ($Username -notmatch '^[A-Za-z0-9._\\@ -]{1,128}$') {
+        Write-Error "Invalid -Username '$Username'. Use 1-128 letters, digits, dots, underscores, backslashes, @, spaces, or hyphens."
+        exit 1
+    }
+}
+
 if (-not (Test-Path -LiteralPath $ArchiveRoot -PathType Container)) {
     Write-Error "ArchiveRoot directory does not exist: $ArchiveRoot"
     exit 1

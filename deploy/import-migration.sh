@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Import a shared iihs-migration-bundle.tar.gz onto a team member's MacBook for local use.
 set -euo pipefail
+umask 077
 
 if [[ $# -lt 1 ]]; then
   echo "Usage: ./deploy/import-migration.sh /path/to/iihs-migration-bundle.tar.gz"
@@ -16,7 +17,28 @@ if [[ ! -f "$BUNDLE" ]]; then
   exit 1
 fi
 
-echo "[1/3] Extracting shared accounts, enrolled employees, encryption key, and InsightFace models ..."
+echo "[1/3] Validating and extracting shared accounts, enrolled employees, encryption key, and InsightFace models ..."
+TAR_ENTRIES="$(tar -tzf "$BUNDLE")"
+while IFS= read -r entry; do
+  [[ -z "$entry" ]] && continue
+  normalized="${entry#./}"
+  case "$entry" in
+    /*|*\\*)
+      echo "ERROR: Refusing unsafe archive entry: $entry" >&2
+      exit 1
+      ;;
+  esac
+  case "/$normalized/" in
+    */../*)
+      echo "ERROR: Refusing path traversal archive entry: $entry" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$normalized" != "var" && "$normalized" != var/* ]]; then
+    echo "ERROR: Refusing archive entry outside var/: $entry" >&2
+    exit 1
+  fi
+done <<< "$TAR_ENTRIES"
 tar -xzf "$BUNDLE" -C "$ROOT"
 
 echo "[2/3] Configuring local .env (localhost:3000 + native Finder picker + InsightFace buffalo_l) ..."
@@ -56,6 +78,12 @@ if key_file.exists():
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
 os.chmod(p, 0o600)
 '
+
+for secret_file in ".env" "var/.local_faces_key" "var/auth.sqlite" "var/faces/faces.sqlite"; do
+  if [[ -f "$secret_file" ]]; then
+    chmod 600 "$secret_file"
+  fi
+done
 
 echo "[3/3] Done! Double-click Start-DigUp.command to launch at http://localhost:3000."
 echo "      Add your own local folders in Settings -> Folders to start local indexing."

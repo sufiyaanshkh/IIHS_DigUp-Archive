@@ -39,7 +39,7 @@ from app.faces.enrollment import (
 
 _PIPELINE_VERSION = "faces-v1"
 _INDEX_SCHEMA_VERSION = 5
-_MAX_IMAGE_BYTES = 10 * 1024 * 1024 * 1024
+_MAX_IMAGE_BYTES = 128 * 1024 * 1024
 _MAX_VIDEO_FRAMES = 500
 _VIDEO_INTERVAL_SECONDS = 5
 _VIDEO_TIMEOUT_SECONDS = 180
@@ -639,6 +639,7 @@ def _video_frames(path: Path, *, threads: int) -> Iterator[tuple[int | None, byt
                 [
                     executable, "-hide_banner", "-loglevel", "info", "-nostdin",
                     "-threads", str(threads), "-filter_threads", str(threads),
+                    "-protocol_whitelist", "file",
                     "-i", str(path),
                     "-vf", expression, "-frames:v", str(_MAX_VIDEO_FRAMES),
                     "-fps_mode", "vfr", "-q:v", "3", str(output),

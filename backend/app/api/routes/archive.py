@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -139,19 +140,30 @@ async def search(body: SearchRequest, request: Request,
         if session.role not in ("SUPER_ADMIN", "ADMIN", "REVIEWER"):
             raise HTTPException(status_code=403, detail="You are not allowed to search by person")
         face_service = getattr(request.app.state, "faces", None)
-        if face_service is not None and face_service.is_enabled():
-            from app.faces.query_parser import parse_hybrid_people_query
+        if face_service is not None:
+            try:
+                if await asyncio.to_thread(face_service.is_enabled):
+                    from app.faces.query_parser import parse_hybrid_people_query
 
-            parsed = parse_hybrid_people_query(body.query, face_service.list_search_people())
-            merged_people = list(dict.fromkeys([
-                *body.people,
-                *(pid for pid in parsed.people_ids if pid not in body.exclude_people),
-            ]))[:10]
-            if merged_people or body.exclude_people:
-                resolved_body = body.model_copy(
-                    update={"mode": "hybrid", "query": parsed.scene_query, "people": merged_people, "natural_people": False}
+                    people_options = await asyncio.to_thread(face_service.list_search_people)
+                    parsed = parse_hybrid_people_query(body.query, people_options)
+                    merged_people = list(dict.fromkeys([
+                        *body.people,
+                        *(pid for pid in parsed.people_ids if pid not in body.exclude_people),
+                    ]))[:10]
+                    if merged_people or body.exclude_people:
+                        resolved_body = body.model_copy(
+                            update={"mode": "hybrid", "query": parsed.scene_query, "people": merged_people, "natural_people": False}
+                        )
+                        return await _person_search(resolved_body, request, session)
+            except sqlite3.Error:
+                fallback_body = body.model_copy(update={"mode": "hybrid", "natural_people": False})
+                return await _text_search_without_people(
+                    fallback_body,
+                    _adapter(request),
+                    session,
+                    "People filtering is unavailable; showing text-only results.",
                 )
-                return await _person_search(resolved_body, request, session)
         body = body.model_copy(update={"mode": "hybrid", "natural_people": False})
     if body.people or body.exclude_people:
         if body.scope != "archive":
@@ -191,11 +203,12 @@ async def _person_search(body: SearchRequest, request: Request, session: Authent
             body, adapter, session, "People filtering is unavailable; showing text-only results."
         )
     try:
-        if not face_service.is_enabled():
+        if not await asyncio.to_thread(face_service.is_enabled):
             return await _text_search_without_people(
                 body, adapter, session, "People matching is disabled; showing text-only results."
             )
-        face_service.audit_person_search(
+        await asyncio.to_thread(
+            face_service.audit_person_search,
             actor_user_id=session.user_id,
             request_id=getattr(request.state, "request_id", None),
             people_ids=body.people,
@@ -203,7 +216,7 @@ async def _person_search(body: SearchRequest, request: Request, session: Authent
             exclude_people=body.exclude_people,
         )
         if not body.query:
-            return _person_gallery(body, adapter, face_service, session)
+            return await asyncio.to_thread(_person_gallery, body, adapter, face_service, session)
         return await _text_person_search(body, adapter, face_service, session)
     except PeopleSearchUnavailable as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -270,18 +283,20 @@ async def _text_person_search(
     session: AuthenticatedSession,
 ) -> dict:
     try:
-        roots = verified_search_roots(adapter.settings)
+        roots = await asyncio.to_thread(verified_search_roots, adapter.settings)
         modified_from_ns, modified_before_ns = _modified_bounds(body)
         for search_limit in (120, 500, 2000):
             raw = await adapter.search_candidates(
                 body.query, body.kinds, body.mode, search_limit,
                 session_id=session.session_id, prefix_last=body.prefix_last,
             )
-            hit_keys = [
-                candidate_key_from_hit(hit, roots)
-                for hit in raw.get("hits", [])
-            ]
-            appearances, total = search_appearances(
+            hit_keys = await asyncio.to_thread(
+                lambda hits=raw.get("hits", []): [
+                    candidate_key_from_hit(hit, roots) for hit in hits
+                ]
+            )
+            appearances, total = await asyncio.to_thread(
+                search_appearances,
                 face_service.config,
                 people_ids=tuple(body.people),
                 people_mode=body.people_mode,
@@ -305,7 +320,8 @@ async def _text_person_search(
                 matched_entries.append((index, raw_hit, appearance))
                 if len(matched_entries) >= body.limit:
                     break
-            registered = adapter.register_hits(
+            registered = await asyncio.to_thread(
+                adapter.register_hits,
                 [entry[1] for entry in matched_entries],
                 session.session_id,
                 session_secret=session.session_secret or session.session_id,
@@ -333,7 +349,8 @@ async def _text_person_search(
                     (entry[2]["root_id"], entry[2]["relative_path"], entry[2]["size"], entry[2]["mtime_ns"])
                     for entry in matched_entries
                 }
-                all_appearances, all_total = search_appearances(
+                all_appearances, all_total = await asyncio.to_thread(
+                    search_appearances,
                     face_service.config,
                     people_ids=tuple(body.people),
                     people_mode=body.people_mode,
@@ -360,7 +377,9 @@ async def _text_person_search(
                     extras = remaining[: body.limit]
                     used_gallery_fallback = True
                 if extras:
-                    current_extras = attach_current_index_paths(adapter.settings, extras)
+                    current_extras = await asyncio.to_thread(
+                        attach_current_index_paths, adapter.settings, extras
+                    )
                     extra_raw_hits = [
                         {
                             "path": str(item["path"]),
@@ -375,7 +394,8 @@ async def _text_person_search(
                         }
                         for item in current_extras
                     ]
-                    extra_registered = adapter.register_hits(
+                    extra_registered = await asyncio.to_thread(
+                        adapter.register_hits,
                         extra_raw_hits,
                         session.session_id,
                         session_secret=session.session_secret or session.session_id,
@@ -655,29 +675,35 @@ def _scan_archive_folder(current: Path, root: Path,
     def walk(directory: Path, first_folder: Path | None = None) -> None:
         with os.scandir(directory) as entries:
             for entry in entries:
-                if entry.name.startswith(".") or entry.is_symlink():
-                    continue
-                path = Path(entry.path)
-                if entry.is_dir(follow_symlinks=False):
+                try:
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        resolved = path.resolve(strict=True)
+                        resolved.relative_to(root)
+                        if any(resolved == excluded or excluded in resolved.parents for excluded in exclusions):
+                            continue
+                        if directory == current:
+                            immediate_folders.append(resolved)
+                            folder_counts[resolved] = 0
+                        try:
+                            walk(resolved, first_folder or resolved)
+                        except (OSError, ValueError):
+                            continue
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
                     resolved = path.resolve(strict=True)
                     resolved.relative_to(root)
                     if any(resolved == excluded or excluded in resolved.parents for excluded in exclusions):
                         continue
-                    if directory == current:
-                        immediate_folders.append(resolved)
-                        folder_counts[resolved] = 0
-                    walk(resolved, first_folder or resolved)
+                    kind = _archive_file_kind(resolved)
+                    if kind is None:
+                        continue
+                    stat_result = entry.stat(follow_symlinks=False)
+                except (OSError, ValueError):
                     continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                resolved = path.resolve(strict=True)
-                resolved.relative_to(root)
-                if any(resolved == excluded or excluded in resolved.parents for excluded in exclusions):
-                    continue
-                kind = _archive_file_kind(resolved)
-                if kind is None:
-                    continue
-                stat_result = entry.stat(follow_symlinks=False)
                 files.append({"path": str(resolved), "kind": kind, "size": stat_result.st_size,
                               "modified": stat_result.st_mtime})
                 if first_folder is not None:
@@ -1021,6 +1047,53 @@ def _etag_matches(header_value: str | None, etag: str) -> bool:
     return any(part.strip() in (etag, f"W/{etag}", "*") for part in header_value.split(","))
 
 
+_SAFE_RENDER_ERRORS = frozenset({
+    "PDF page is outside the indexed document",
+    "Video timestamp is outside the indexed clip",
+})
+
+
+def _safe_render_error(exc: ValueError) -> str:
+    message = str(exc)
+    if message in _SAFE_RENDER_ERRORS:
+        return message
+    return "DigUp could not render a preview for this file"
+
+
+def _lookup_preview_cache(
+    request: Request,
+    handle: str,
+    session: AuthenticatedSession,
+    *,
+    loc: float | None,
+    pixels: int,
+    frame_only: bool,
+) -> tuple[PreviewCache, str, str, Path | None]:
+    reference = _authorized_media(request, handle, session)
+    stat_info = reference.path.stat()
+    cache = _preview_cache()
+    if loc is not None:
+        effective_loc: float | None = loc
+    else:
+        raw_hit_loc = reference.hit.get("loc")
+        effective_loc = (
+            float(raw_hit_loc)
+            if isinstance(raw_hit_loc, (int, float)) and not isinstance(raw_hit_loc, bool)
+            else None
+        )
+    key = cache.cache_key(
+        reference.path,
+        size=stat_info.st_size,
+        mtime_ns=stat_info.st_mtime_ns,
+        loc=effective_loc,
+        pixels=pixels,
+        frame_only=frame_only,
+    )
+    etag = cache.etag_for(key)
+    cached = cache.get(key)
+    return cache, key, etag, cached
+
+
 @router.get("/media/{handle}/preview")
 async def media_preview(
     handle: str,
@@ -1031,26 +1104,22 @@ async def media_preview(
 ):
     _validate_preview_pixels(pixels)
     try:
-        reference = _authorized_media(request, handle, session)
-        stat_info = reference.path.stat()
-        cache = _preview_cache()
-        key = cache.cache_key(
-            reference.path,
-            size=stat_info.st_size,
-            mtime_ns=stat_info.st_mtime_ns,
+        cache, key, etag, cached = await asyncio.to_thread(
+            _lookup_preview_cache,
+            request,
+            handle,
+            session,
             loc=loc,
             pixels=pixels,
             frame_only=False,
         )
-        etag = cache.etag_for(key)
-        cached = cache.get(key)
         if cached is not None and _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=3600"})
         if cached is not None:
             return _preview_response(cached, etag=etag)
         preview = await _adapter(request).render(handle, at=loc, pixels=pixels,
                                                  session_id=session.session_id)
-        stored = cache.put(key, preview)
+        stored = await asyncio.to_thread(cache.put, key, preview)
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
@@ -1058,7 +1127,7 @@ async def media_preview(
     except MediaUnsupported as exc:
         raise HTTPException(status_code=415, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=_safe_render_error(exc)) from exc
     except DigUpTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except DigUpUnavailable as exc:
@@ -1078,26 +1147,22 @@ async def video_frame(
 ):
     _validate_preview_pixels(pixels)
     try:
-        reference = _authorized_media(request, handle, session)
-        stat_info = reference.path.stat()
-        cache = _preview_cache()
-        key = cache.cache_key(
-            reference.path,
-            size=stat_info.st_size,
-            mtime_ns=stat_info.st_mtime_ns,
+        cache, key, etag, cached = await asyncio.to_thread(
+            _lookup_preview_cache,
+            request,
+            handle,
+            session,
             loc=at,
             pixels=pixels,
             frame_only=True,
         )
-        etag = cache.etag_for(key)
-        cached = cache.get(key)
         if cached is not None and _etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=3600"})
         if cached is not None:
             return _preview_response(cached, etag=etag)
         preview = await _adapter(request).render(handle, at=at, pixels=pixels, frame_only=True,
                                                  session_id=session.session_id)
-        stored = cache.put(key, preview)
+        stored = await asyncio.to_thread(cache.put, key, preview)
     except MediaNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except MediaForbidden as exc:
@@ -1105,7 +1170,7 @@ async def video_frame(
     except MediaUnsupported as exc:
         raise HTTPException(status_code=415, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=_safe_render_error(exc)) from exc
     except DigUpTimeout as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except DigUpUnavailable as exc:
@@ -1152,6 +1217,19 @@ def media_stream(handle: str, request: Request,
     })
 
 
+_OPEN_LOCAL_ALLOWED_KINDS = frozenset({"image", "screenshot", "pdf", "audio", "video"})
+_OPEN_LOCAL_ALLOWED_EXTENSIONS = frozenset({
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "tif", "tiff",
+    "webp", "heic", "heif", "avif", "psd", "tga", "pnm", "ppm", "pgm",
+    "cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2",
+    "pdf",
+    "mp3", "m4a", "m4b", "aac", "wav", "wave", "flac", "ogg", "oga",
+    "opus", "aiff", "aif", "wma", "amr", "caf", "mka",
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "3gp",
+    "3g2", "mpg", "mpeg", "m2v", "ogv", "mxf",
+})
+
+
 @router.post("/media/{handle}/open-local")
 def media_open_local(
     handle: str,
@@ -1176,18 +1254,41 @@ def media_open_local(
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     if not reference.path.is_file():
         raise HTTPException(status_code=404, detail="Media source is unavailable")
+    kind = reference.hit.get("kind")
+    ext = reference.path.suffix.lower().lstrip(".")
+    if (
+        reference.code
+        or kind not in _OPEN_LOCAL_ALLOWED_KINDS
+        or ext not in _OPEN_LOCAL_ALLOWED_EXTENSIONS
+    ):
+        raise HTTPException(status_code=415, detail="Opening this file type locally is not allowed")
     try:
         if sys.platform == "darwin":
             opener = shutil.which("open") or "/usr/bin/open"
-            subprocess.Popen([opener, str(reference.path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                [opener, str(reference.path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
         elif sys.platform == "win32":
             os.startfile(str(reference.path))  # type: ignore[attr-defined]
         else:
             opener = shutil.which("xdg-open")
             if opener is None:
                 raise HTTPException(status_code=503, detail="Local file viewer is unavailable on this system")
-            subprocess.Popen([opener, str(reference.path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError as exc:
+            subprocess.run(
+                [opener, str(reference.path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                start_new_session=True,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise HTTPException(status_code=503, detail="Could not open the file in the local viewer") from exc
     audit_action(request, session, "archive.media_opened_local")
     return {"opened": True}
@@ -1204,10 +1305,13 @@ def _preview_response(path: Path, *, etag: str | None = None) -> FileResponse:
 
 
 _UPLOAD_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB per uploaded file
+_UPLOAD_MIN_FREE_BYTES = 256 * 1024 * 1024  # 256 MiB minimum free disk space
 _BLOCKED_UPLOAD_EXTENSIONS = {
     "exe", "bat", "cmd", "com", "msi", "ps1", "psm1", "sh", "bash", "zsh",
-    "dll", "so", "dylib", "vbs", "vbe", "js", "jse", "wsf", "scr", "pif",
-    "app", "dmg", "pkg", "deb", "rpm",
+    "dll", "so", "dylib", "vbs", "vbe", "js", "jse", "mjs", "cjs", "wsf",
+    "scr", "pif", "app", "dmg", "pkg", "deb", "rpm",
+    "command", "terminal", "workflow", "scpt", "py", "jar", "hta", "lnk",
+    "url", "desktop", "svg", "html", "htm", "php", "rb", "pl",
 }
 _SAFE_FOLDER_RE = re.compile(r"[^A-Za-z0-9 _.-]+")
 
@@ -1251,6 +1355,65 @@ def _pick_upload_archive_root(adapter) -> Path:
     raise HTTPException(status_code=503, detail="No online archive folder is configured for uploads")
 
 
+def _prepare_upload_target(adapter, rel: PurePosixPath, safe_folder: str) -> tuple[Path, Path, BinaryIO]:
+    archive_root = _pick_upload_archive_root(adapter)
+    uploads_root = (archive_root / "Uploads" / safe_folder).resolve()
+    try:
+        uploads_root.relative_to(archive_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid upload destination") from exc
+
+    target_path = (uploads_root / Path(*rel.parts)).resolve()
+    try:
+        target_path.relative_to(uploads_root)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid upload file path") from exc
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        free_bytes = shutil.disk_usage(target_path.parent).free
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Could not verify available disk space for upload") from exc
+    if free_bytes < _UPLOAD_MIN_FREE_BYTES:
+        raise HTTPException(status_code=507, detail="Not enough free disk space for upload")
+
+    if target_path.exists():
+        stem, suffix = target_path.stem, target_path.suffix
+        counter = 1
+        while (target_path.parent / f"{stem}_{counter}{suffix}").exists() and counter < 10_000:
+            counter += 1
+        target_path = target_path.parent / f"{stem}_{counter}{suffix}"
+
+    fd, temp_name = tempfile.mkstemp(prefix=".iihs-upload-", dir=target_path.parent)
+    temp_path = Path(temp_name)
+    try:
+        output = os.fdopen(fd, "wb")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        temp_path.unlink(missing_ok=True)
+        raise
+    return target_path, temp_path, output
+
+
+def _flush_and_close_upload(output: BinaryIO) -> None:
+    try:
+        output.flush()
+        os.fsync(output.fileno())
+    finally:
+        output.close()
+
+
+def _finalize_upload_file(temp_path: Path, target_path: Path) -> None:
+    try:
+        os.link(temp_path, target_path)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail="Upload destination already exists; retry the upload") from exc
+    temp_path.unlink(missing_ok=True)
+
+
 @router.post("/archive/upload")
 async def upload_archive_file(
     request: Request,
@@ -1280,48 +1443,30 @@ async def upload_archive_file(
     if ext in _BLOCKED_UPLOAD_EXTENSIONS or ext in excluded_exts:
         raise HTTPException(status_code=422, detail="This file type is not allowed for archive upload")
 
-    archive_root = _pick_upload_archive_root(adapter)
     safe_folder = _sanitize_upload_folder(folder)
-    uploads_root = (archive_root / "Uploads" / safe_folder).resolve()
-    try:
-        uploads_root.relative_to(archive_root)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Invalid upload destination") from exc
-
-    target_path = (uploads_root / Path(*rel.parts)).resolve()
-    try:
-        target_path.relative_to(uploads_root)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Invalid upload file path") from exc
-
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    if target_path.exists():
-        stem, suffix = target_path.stem, target_path.suffix
-        counter = 1
-        while (target_path.parent / f"{stem}_{counter}{suffix}").exists() and counter < 10_000:
-            counter += 1
-        target_path = target_path.parent / f"{stem}_{counter}{suffix}"
-
-    fd, temp_name = tempfile.mkstemp(prefix=".iihs-upload-", dir=target_path.parent)
-    temp_path = Path(temp_name)
+    target_path, temp_path, output = await asyncio.to_thread(
+        _prepare_upload_target, adapter, rel, safe_folder
+    )
     total_bytes = 0
+    closed = False
     try:
-        with os.fdopen(fd, "wb") as output:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                total_bytes += len(chunk)
-                if total_bytes > _UPLOAD_MAX_FILE_BYTES:
-                    raise HTTPException(status_code=413, detail="Uploaded file exceeds the 2 GB limit")
-                output.write(chunk)
-            output.flush()
-            os.fsync(output.fileno())
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > _UPLOAD_MAX_FILE_BYTES:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds the 2 GB limit")
+            await asyncio.to_thread(output.write, chunk)
+        await asyncio.to_thread(_flush_and_close_upload, output)
+        closed = True
         if total_bytes == 0:
-            temp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(temp_path.unlink, missing_ok=True)
             raise HTTPException(status_code=422, detail="Uploaded file is empty")
-        os.replace(temp_path, target_path)
+        await asyncio.to_thread(_finalize_upload_file, temp_path, target_path)
     except Exception:
-        temp_path.unlink(missing_ok=True)
+        if not closed:
+            await asyncio.to_thread(output.close)
+        await asyncio.to_thread(temp_path.unlink, missing_ok=True)
         raise
 
     audit_action(request, session, "archive.upload")
