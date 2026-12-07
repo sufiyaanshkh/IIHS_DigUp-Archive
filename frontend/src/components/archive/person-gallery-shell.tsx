@@ -43,6 +43,18 @@ export function PersonGalleryShell({ user, personId }: { user: AuthenticatedUser
   });
   const results = useMemo(() => query.data?.hits.map(toArchiveResult) ?? [], [query.data]);
   const selected = results.find((result) => result.id === selectedId) ?? null;
+  const metadata = useQuery({
+    queryKey: ["archive-media", selected?.id],
+    queryFn: () => archiveApi.mediaMetadata(selected!.id),
+    enabled: Boolean(selected),
+    retry: false,
+  });
+  const imageMetadata = useQuery({
+    queryKey: ["archive-image-metadata", selected?.id],
+    queryFn: () => archiveApi.imageMetadata(selected!.id),
+    enabled: selected?.kind === "image" || selected?.kind === "screenshot" || selected?.kind === "video",
+    retry: false,
+  });
 
   if (!allowed) return <main className="p-8 text-sm text-brick">You are not allowed to search by person.</main>;
   if (people.isLoading) return <main role="status" className="p-8 text-sm text-ink/65">Loading person appearances…</main>;
@@ -96,8 +108,16 @@ export function PersonGalleryShell({ user, personId }: { user: AuthenticatedUser
               {previewOpen && selected ? <aside aria-label="Selected appearance" className="flex w-full shrink-0 flex-col overflow-auto border-l border-rule-grey/45 xl:w-[min(38vw,480px)]">
                 <button type="button" className="min-h-11 border-b border-rule-grey/40 bg-sand-light/70 px-5 text-left text-sm font-medium text-brick transition-colors hover:bg-warm-sand focus-visible:outline-2 focus-visible:outline-brick xl:hidden"
                   onClick={() => setPreviewOpen(false)}>← Back to appearances</button>
-                <PreviewPane result={selected} metadataLoading={false} metadataError={null}
-                  imageMetadataLoading={false} imageMetadataError={null} />
+                <PreviewPane
+                  key={selected.id}
+                  result={selected}
+                  metadata={metadata.data}
+                  metadataLoading={metadata.isLoading}
+                  metadataError={metadata.error instanceof Error ? metadata.error.message : null}
+                  imageMetadata={imageMetadata.data}
+                  imageMetadataLoading={imageMetadata.isLoading}
+                  imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null}
+                />
               </aside> : null}
             </div>}
     </section>

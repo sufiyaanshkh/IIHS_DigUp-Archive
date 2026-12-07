@@ -4,8 +4,10 @@ const BUILD_VERSION = process.env.NEXT_PUBLIC_BUILD_VERSION || "v0.1-eod";
 const FEEDBACK_URL = process.env.NEXT_PUBLIC_FEEDBACK_URL || "";
 
 export function StatusBar({ resultCount, query, engineReady, backendUnavailable, indexedFiles, searchError }: Props) {
-  const feedbackHref = FEEDBACK_URL
-    ? `${FEEDBACK_URL}${FEEDBACK_URL.includes("?") ? "&" : "?"}version=${encodeURIComponent(BUILD_VERSION)}`
+  const trimmedFeedbackUrl = FEEDBACK_URL.trim();
+  const safeFeedbackUrl = /^https?:\/\//i.test(trimmedFeedbackUrl) ? trimmedFeedbackUrl : "";
+  const feedbackHref = safeFeedbackUrl
+    ? `${safeFeedbackUrl}${safeFeedbackUrl.includes("?") ? "&" : "?"}version=${encodeURIComponent(BUILD_VERSION)}`
     : "";
   const statusText = searchError
     ?? (backendUnavailable

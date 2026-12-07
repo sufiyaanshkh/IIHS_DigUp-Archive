@@ -401,11 +401,12 @@ function UserEditor({
   onReset: (password: string) => Promise<boolean>;
 }) {
   const [showReset, setShowReset] = useState(false);
+  const roleEditable = roles.includes(user.role);
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    const role = roles.find((item) => item === data.get("role"));
+    const role = roleEditable ? roles.find((item) => item === data.get("role")) : user.role;
     const status = statuses.find((item) => item === data.get("status"));
     if (!role || !status) return;
     const email = String(data.get("email"));
@@ -438,6 +439,7 @@ function UserEditor({
       ) : null}
 
       <form
+        key={`${user.display_name}:${user.email}:${user.role}:${user.status}`}
         onSubmit={save}
         className="grid items-end gap-3 md:grid-cols-2 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.9fr)_auto]"
       >
@@ -475,13 +477,25 @@ function UserEditor({
 
         <label className={labelClass}>
           <span className="lg:sr-only">Role</span>
-          <select className={fieldClass} name="role" defaultValue={user.role}>
-            {roles.map((role) => (
-              <option key={role} value={role}>
-                {roleLabels[role]}
-              </option>
-            ))}
-          </select>
+          {roleEditable ? (
+            <select className={fieldClass} name="role" defaultValue={user.role}>
+              {roles.map((role) => (
+                <option key={role} value={role}>
+                  {roleLabels[role]}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              className={fieldClass}
+              name="role"
+              value={user.role}
+              disabled
+              aria-label={`Role: ${roleLabels[user.role]} (read-only)`}
+            >
+              <option value={user.role}>{roleLabels[user.role]}</option>
+            </select>
+          )}
         </label>
 
         <label className={labelClass}>

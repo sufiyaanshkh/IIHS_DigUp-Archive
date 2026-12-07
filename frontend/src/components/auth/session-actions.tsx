@@ -46,7 +46,11 @@ export function SessionActions() {
         <span className="hidden sm:inline">Sign out</span>
       </Button>
       {logout.error ? (
-        <span role="alert" className="sr-only">
+        <span
+          role="alert"
+          className="max-w-56 truncate text-xs text-brick"
+          title={logout.error.message}
+        >
           {logout.error.message}
         </span>
       ) : null}

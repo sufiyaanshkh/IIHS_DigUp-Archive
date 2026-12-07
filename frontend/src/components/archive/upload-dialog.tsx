@@ -3,7 +3,9 @@
 import { useRef, useState } from "react";
 import { FolderUp, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { archiveApi } from "@/lib/archive-api";
+import { ArchiveApiError, archiveApi } from "@/lib/archive-api";
+
+const FATAL_UPLOAD_STATUSES = new Set([401, 403, 429, 500, 507]);
 
 type SelectedUpload = {
   file: File;
@@ -57,32 +59,60 @@ export function UploadButtonAndDialog() {
     const targetFolder = folderName.trim() || defaultFolderName();
     let uploadedCount = 0;
     let skippedCount = 0;
+    let fatalError: string | null = null;
     let finalFolder = `Uploads/${targetFolder}`;
     setProgress({ done: 0, total: files.length, skipped: 0 });
 
     for (let i = 0; i < files.length; i += 1) {
       const item = files[i];
-      const isLast = i === files.length - 1;
       try {
         const res = await archiveApi.uploadFile({
           folder: targetFolder,
           relativePath: item.relativePath,
           file: item.file,
-          triggerIndex: isLast,
+          triggerIndex: false,
         });
         uploadedCount += 1;
         finalFolder = res.target_folder;
-      } catch {
+      } catch (reason) {
+        if (reason instanceof ArchiveApiError && (FATAL_UPLOAD_STATUSES.has(reason.status) || reason.status >= 500)) {
+          fatalError = reason.message || `Upload failed (${reason.status}).`;
+          break;
+        }
         skippedCount += 1;
       }
       setProgress({ done: i + 1, total: files.length, skipped: skippedCount });
     }
 
-    setUploading(false);
+    let indexTriggerFailed = false;
     if (uploadedCount > 0) {
+      try {
+        await archiveApi.startIndexing();
+      } catch {
+        indexTriggerFailed = true;
+      }
+    }
+
+    setUploading(false);
+    if (fatalError) {
+      setError(
+        uploadedCount > 0
+          ? `Upload stopped: ${fatalError} (${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} uploaded before the error).`
+          : fatalError,
+      );
+      if (uploadedCount > 0) {
+        setNotice(
+          indexTriggerFailed
+            ? `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}, but automatic indexing could not be started.`
+            : `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}. Indexing and face recognition will run automatically.`,
+        );
+      }
+    } else if (uploadedCount > 0) {
       setFiles([]);
       setNotice(
-        `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}${skippedCount ? ` (${skippedCount} skipped)` : ""}. Indexing and face recognition will run automatically.`,
+        indexTriggerFailed
+          ? `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}${skippedCount ? ` (${skippedCount} skipped)` : ""}, but automatic indexing could not be started.`
+          : `Uploaded ${uploadedCount} ${uploadedCount === 1 ? "file" : "files"} into ${finalFolder}${skippedCount ? ` (${skippedCount} skipped)` : ""}. Indexing and face recognition will run automatically.`,
       );
     } else {
       setError("No files could be uploaded. Check that an archive folder is online and file types are supported.");
@@ -156,14 +186,20 @@ export function UploadButtonAndDialog() {
                     webkitdirectory=""
                     directory=""
                     className="hidden"
-                    onChange={(event) => collectFiles(event.target.files, true)}
+                    onChange={(event) => {
+                      collectFiles(event.target.files, true);
+                      event.target.value = "";
+                    }}
                   />
                   <input
                     ref={filesInputRef}
                     type="file"
                     multiple
                     className="hidden"
-                    onChange={(event) => collectFiles(event.target.files, false)}
+                    onChange={(event) => {
+                      collectFiles(event.target.files, false);
+                      event.target.value = "";
+                    }}
                   />
                   <Button
                     type="button"

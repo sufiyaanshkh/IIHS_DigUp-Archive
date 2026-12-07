@@ -91,7 +91,11 @@ export function PreviewPane({ result, metadata, metadataLoading, metadataError, 
     setDownloadError(null);
     try {
       await archiveApi.mediaMetadata(result.id);
-      window.location.assign(result.download_url);
+      const downloadUrl =
+        typeof result.download_url === "string" && result.download_url.startsWith("/api/media/")
+          ? result.download_url
+          : `/api/media/${encodeURIComponent(result.id)}/download`;
+      window.location.assign(downloadUrl);
     } catch (error) {
       setDownloadError(error instanceof ArchiveApiError && error.status === 404
         ? "This result link has expired. Search again to refresh it."

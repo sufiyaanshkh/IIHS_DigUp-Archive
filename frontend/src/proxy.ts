@@ -24,11 +24,9 @@ export function proxy(request: NextRequest) {
     "base-uri 'self'",
     "form-action 'self'",
   ].join("; ");
-  const requestHeaders = new Headers(request.headers);
-  requestHeaders.set("Content-Security-Policy", policy);
-
-  const response = NextResponse.next({ request: { headers: requestHeaders } });
+  const response = NextResponse.next();
   response.headers.set("Content-Security-Policy", policy);
+  response.headers.set("X-Frame-Options", "DENY");
   return response;
 }
 

@@ -32,10 +32,18 @@ export function RegisterForm() {
   const strength = passwordStrength(passwordValue ?? "");
 
   useEffect(() => {
+    let active = true;
     authApi
       .registrationEnabled()
-      .then(setEnabled)
-      .catch(() => setNotice("Registration status is unavailable."));
+      .then((value) => {
+        if (active) setEnabled(value);
+      })
+      .catch(() => {
+        if (active) setNotice("Registration status is unavailable.");
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const submit = async (values: RegisterValues) => {

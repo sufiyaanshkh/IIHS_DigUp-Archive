@@ -210,17 +210,23 @@ export class FaceApiError extends Error {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = init?.method?.toUpperCase() ?? "GET";
-  const csrfHeaders = method !== "GET" && method !== "HEAD" ? await authApi.csrfHeaders() : {};
-  const response = await fetch(path, {
+  const needsCsrf = method !== "GET" && method !== "HEAD";
+  const csrfHeaders = needsCsrf ? await authApi.csrfHeaders() : {};
+  const send = (headers: Record<string, string>) => fetch(path, {
     ...init,
     credentials: "same-origin",
     cache: "no-store",
     headers: {
       Accept: "application/json",
       ...init?.headers,
-      ...csrfHeaders,
+      ...headers,
     },
   });
+  let response = await send(csrfHeaders);
+  if (needsCsrf && response.status === 403) {
+    response = await send(await authApi.refreshCsrfHeaders());
+  }
+  if (response.status === 401 && typeof window !== "undefined") window.location.replace("/");
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
     let details: Record<string, unknown> | undefined;

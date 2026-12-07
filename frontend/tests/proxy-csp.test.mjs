@@ -58,7 +58,8 @@ test("proxy emits production CSP aligned with next.config.ts without strict-dyna
     assert.equal(res.type, "next");
     const csp = res.headers.get("Content-Security-Policy");
     assert.ok(csp, "response should set Content-Security-Policy");
-    assert.equal(res.init.request.headers.get("Content-Security-Policy"), csp);
+    assert.equal(res.init, undefined, "proxy should not inject unused CSP request headers");
+    assert.equal(res.headers.get("X-Frame-Options"), "DENY");
 
     assert.match(csp, /default-src 'self'/);
     assert.match(csp, /script-src 'self' 'unsafe-inline'(?:;|$)/);

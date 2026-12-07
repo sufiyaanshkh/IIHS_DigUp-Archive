@@ -21,15 +21,26 @@ export type AuditEvent = {
 export type RegistrationConfig = { enabled: boolean; deployment_allowed: boolean; effective: boolean };
 
 async function request<T>(path: string, method = "GET", body?: object): Promise<T> {
-  const csrf = method === "GET" ? {} : await authApi.csrfHeaders();
-  const response = await fetch(path, {
+  const normalizedMethod = method.toUpperCase();
+  const needsCsrf = normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
+  const csrfHeaders = needsCsrf ? await authApi.csrfHeaders() : {};
+  const send = (headers: Record<string, string>) => fetch(path, {
     method, credentials: "same-origin", cache: "no-store",
-    headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}), ...csrf },
+    headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}), ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
+  let response = await send(csrfHeaders);
+  if (needsCsrf && response.status === 403) {
+    response = await send(await authApi.refreshCsrfHeaders());
+  }
+  if (response.status === 401 && typeof window !== "undefined") window.location.replace("/");
   if (!response.ok) {
-    const data: { detail?: unknown } = await response.json();
-    throw new Error(typeof data.detail === "string" ? data.detail : `Request failed (${response.status})`);
+    let detail = `Request failed (${response.status})`;
+    try {
+      const data = await response.json() as { detail?: unknown };
+      if (typeof data.detail === "string") detail = data.detail;
+    } catch { /* Keep the HTTP status as the fallback for non-JSON errors. */ }
+    throw new Error(detail);
   }
   return response.json();
 }

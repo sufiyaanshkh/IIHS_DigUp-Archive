@@ -2,11 +2,12 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Archive, AudioLines, ChevronLeft, ChevronRight, FileText, Grid2X2, Image as ImageIcon, List, RefreshCw, Search, Settings, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArchiveApiError, archiveApi } from "@/lib/archive-api";
+import { facesApi } from "@/lib/faces-api";
 import { formatBytes, toArchiveResult, type ArchiveItem, type ImageMetadata, type MediaMetadata, type ResultKind } from "@/lib/archive-types";
 import type { AuthenticatedUser } from "@/lib/server-session";
 import { ArchiveSectionNav } from "@/components/archive/archive-section-nav";
@@ -26,8 +27,18 @@ type Props = { user: AuthenticatedUser; initialSourceId: string | null; initialF
 
 export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props) {
   const router = useRouter();
-  const [sourceId, setSourceId] = useState<string | null>(initialSourceId);
-  const [folder, setFolder] = useState(initialFolder);
+  const searchParams = useSearchParams();
+  const paramSource = searchParams?.get("source");
+  const paramFolder = searchParams?.get("folder");
+  const syncedSourceId = searchParams?.has("source")
+    ? (paramSource && paramSource.length <= 64 ? paramSource : null)
+    : initialSourceId;
+  const syncedFolder = searchParams?.has("folder")
+    ? (paramFolder && paramFolder.length <= 1024 ? paramFolder : ".")
+    : initialFolder;
+  const [sourceId, setSourceId] = useState<string | null>(syncedSourceId);
+  const [folder, setFolder] = useState(syncedFolder);
+  const [lastSyncedLocation, setLastSyncedLocation] = useState({ sourceId: syncedSourceId, folder: syncedFolder });
   const [text, setText] = useState("");
   const [query, setQuery] = useState("");
   const [mediaType, setMediaType] = useState("");
@@ -41,8 +52,23 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
   const [view, setView] = useState<View>("grid");
   const [offset, setOffset] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  if (lastSyncedLocation.sourceId !== syncedSourceId || lastSyncedLocation.folder !== syncedFolder) {
+    setLastSyncedLocation({ sourceId: syncedSourceId, folder: syncedFolder });
+    setSourceId(syncedSourceId);
+    setFolder(syncedFolder);
+    setOffset(0);
+    setSelectedId(null);
+  }
   const canManage = user.role === "SUPER_ADMIN" || user.role === "ADMIN" || user.role === "ARCHIVE_OPERATOR";
   const canManageUsers = user.role === "SUPER_ADMIN" || user.role === "ADMIN";
+  const canSearchPeople = ["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role);
+  const faceStatus = useQuery({
+    queryKey: ["face-search-status"],
+    queryFn: facesApi.status,
+    enabled: canSearchPeople,
+    retry: false,
+  });
+  const facesEnabled = canSearchPeople && faceStatus.data?.enabled === true;
 
   const sourceListing = useQuery({
     queryKey: ["all-archive-sources"],
@@ -129,8 +155,8 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
       </header>
       <ArchiveSectionNav
         active="all-archive"
-        canPeople={["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role)}
-        canReview={["SUPER_ADMIN", "ADMIN", "REVIEWER"].includes(user.role)}
+        canPeople={facesEnabled}
+        canReview={facesEnabled}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -228,7 +254,7 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
 
         {selected && result ? <div className="flex min-h-0 w-full flex-col overflow-auto xl:w-[clamp(360px,28vw,512px)] xl:shrink-0">
           <button type="button" className="min-h-11 border-b border-rule-grey/40 bg-sand-light/70 px-5 text-left text-sm font-medium text-brick transition-colors hover:bg-warm-sand focus-visible:outline-2 focus-visible:outline-brick xl:hidden" onClick={() => setSelectedId(null)}><ChevronLeft aria-hidden="true" className="mr-1 inline size-4" />Back to archive</button>
-          <PreviewPane result={result} metadata={metadata.data as MediaMetadata | undefined} metadataLoading={metadata.isLoading} metadataError={metadata.error instanceof Error ? metadata.error.message : null} imageMetadata={imageMetadata.data as ImageMetadata | undefined} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} />
+          <PreviewPane key={result.id} result={result} metadata={metadata.data as MediaMetadata | undefined} metadataLoading={metadata.isLoading} metadataError={metadata.error instanceof Error ? metadata.error.message : null} imageMetadata={imageMetadata.data as ImageMetadata | undefined} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} />
         </div> : null}
       </div>
     </section>

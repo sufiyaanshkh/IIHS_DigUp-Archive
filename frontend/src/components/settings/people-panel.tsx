@@ -126,6 +126,7 @@ export function PeoplePanel({
   const [autoAppliedJobId, setAutoAppliedJobId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const mountedRef = useRef(true);
+  const appliedJobIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -229,88 +230,101 @@ export function PeoplePanel({
   useEffect(() => {
     if (!activeJobId || !["queued", "running"].includes(activeJobState ?? "")) return;
     let active = true;
+    let timer: number | undefined;
     const poll = async () => {
+      let shouldContinue = true;
       try {
         const updated = await facesApi.job(activeJobId);
-        if (active) {
-          setJob(updated);
-          if (updated.state === "ready") {
-            const nextDrafts = Object.fromEntries(
-              updated.people.map((person) => [person.folder, initialDraft(person)]),
+        if (!active) return;
+        setJob(updated);
+        if (!["queued", "running"].includes(updated.state)) {
+          shouldContinue = false;
+        }
+        if (updated.state === "ready") {
+          const nextDrafts = Object.fromEntries(
+            updated.people.map((person) => [person.folder, initialDraft(person)]),
+          );
+          setDrafts((current) => (Object.keys(current).length ? current : nextDrafts));
+          if (
+            autoEnrollDirect &&
+            autoAppliedJobId !== updated.id &&
+            !appliedJobIdsRef.current.has(updated.id)
+          ) {
+            const existingNames = new Set(
+              people.map((existing) => existing.display_name.trim().toLocaleLowerCase()),
             );
-            setDrafts((current) => (Object.keys(current).length ? current : nextDrafts));
-            if (autoEnrollDirect && autoAppliedJobId !== updated.id) {
-              const existingNames = new Set(
-                people.map((existing) => existing.display_name.trim().toLocaleLowerCase()),
+            const conflicting = updated.people.filter(
+              (person) =>
+                !person.skipped &&
+                person.usable_photos > 0 &&
+                (person.issues.includes("name_collision_requires_employee_id") ||
+                  existingNames.has(person.display_name.trim().toLocaleLowerCase())),
+            );
+            if (conflicting.length > 0) {
+              appliedJobIdsRef.current.add(updated.id);
+              setAutoAppliedJobId(updated.id);
+              setNotice(
+                `${conflicting.length} ${conflicting.length === 1 ? "person has" : "people have"} a matching name already enrolled. Choose Merge, Rename, or Ignore below — all other people are ready to enroll.`,
               );
-              const conflicting = updated.people.filter(
-                (person) =>
-                  !person.skipped &&
-                  person.usable_photos > 0 &&
-                  (person.issues.includes("name_collision_requires_employee_id") ||
-                    existingNames.has(person.display_name.trim().toLocaleLowerCase())),
-              );
-              if (conflicting.length > 0) {
+            } else {
+              const directEdits = updated.people
+                .filter((person) => !person.skipped && person.usable_photos > 0)
+                .map((person) => ({
+                  folder: person.folder,
+                  skip: false,
+                  status: "active" as FacePersonStatus,
+                  employee_id: person.employee_id,
+                  email: person.email,
+                  consent_state: "lawful_basis" as FaceConsentState,
+                  consent_at: new Date().toISOString(),
+                  notice_version: "internal-directory",
+                  consent_basis_note: "IIHS employee directory",
+                  exclude_photos: [],
+                }));
+              if (directEdits.length > 0) {
+                appliedJobIdsRef.current.add(updated.id);
                 setAutoAppliedJobId(updated.id);
-                setNotice(
-                  `${conflicting.length} ${conflicting.length === 1 ? "person has" : "people have"} a matching name already enrolled. Choose Merge, Rename, or Ignore below — all other people are ready to enroll.`,
-                );
-              } else {
-                const directEdits = updated.people
-                  .filter((person) => !person.skipped && person.usable_photos > 0)
-                  .map((person) => ({
-                    folder: person.folder,
-                    skip: false,
-                    status: "active" as FacePersonStatus,
-                    employee_id: person.employee_id,
-                    email: person.email,
-                    consent_state: "lawful_basis" as FaceConsentState,
-                    consent_at: new Date().toISOString(),
-                    notice_version: "internal-directory",
-                    consent_basis_note: "IIHS employee directory",
-                    exclude_photos: [],
-                  }));
-                if (directEdits.length > 0) {
-                  setAutoAppliedJobId(updated.id);
-                  setBusy(true);
-                  facesApi
-                    .apply(updated.id, directEdits)
-                    .then((applyResult) => {
+                setBusy(true);
+                facesApi
+                  .apply(updated.id, directEdits)
+                  .then((applyResult) => {
+                    if (!mountedRef.current) return;
+                    setJob((prev) => (prev ? { ...prev, state: "applied", apply_result: applyResult } : prev));
+                    setNotice("Employees enrolled automatically and media face recognition started.");
+                    return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
                       if (!mountedRef.current) return;
-                      setJob((prev) => (prev ? { ...prev, state: "applied", apply_result: applyResult } : prev));
-                      setNotice("Employees enrolled automatically and media face recognition started.");
-                      return Promise.all([facesApi.people(), facesApi.scanStatus()]).then(([list, scan]) => {
-                        if (!mountedRef.current) return;
-                        setPeople(list);
-                        setPersonDrafts(Object.fromEntries(list.map((person) => [person.id, personDraft(person)])));
-                        setScanStatus(scan);
-                      });
-                    })
-                    .catch((reason: unknown) => {
-                      if (mountedRef.current) {
-                        setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
-                      }
-                    })
-                    .finally(() => {
-                      if (mountedRef.current) setBusy(false);
+                      setPeople(list);
+                      setPersonDrafts(Object.fromEntries(list.map((person) => [person.id, personDraft(person)])));
+                      setScanStatus(scan);
                     });
-                }
+                  })
+                  .catch((reason: unknown) => {
+                    if (mountedRef.current) {
+                      setError(reason instanceof Error ? reason.message : "Auto-enrollment could not complete.");
+                    }
+                  })
+                  .finally(() => {
+                    if (mountedRef.current) setBusy(false);
+                  });
               }
             }
           }
-          if (updated.state === "failed" && updated.error) setError(updated.error);
         }
+        if (updated.state === "failed" && updated.error) setError(updated.error);
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : "Enrollment progress is unavailable.");
+      } finally {
+        if (active && shouldContinue) {
+          timer = window.setTimeout(() => {
+            void poll();
+          }, 500);
+        }
       }
     };
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 500);
     void poll();
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [activeJobId, activeJobState, autoEnrollDirect, autoAppliedJobId, people]);
 
@@ -318,20 +332,32 @@ export function PeoplePanel({
   useEffect(() => {
     if (!["queued", "scanning", "paused", "stopping"].includes(scanState ?? "")) return;
     let active = true;
+    let timer: number | undefined;
     const poll = async () => {
+      let shouldContinue = true;
       try {
         const updated = await facesApi.scanStatus();
-        if (active) setScanStatus(updated);
+        if (!active) return;
+        setScanStatus(updated);
+        if (!["queued", "scanning", "paused", "stopping"].includes(updated.state)) {
+          shouldContinue = false;
+        }
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : "Media scan progress is unavailable.");
+      } finally {
+        if (active && shouldContinue) {
+          timer = window.setTimeout(() => {
+            void poll();
+          }, 2000);
+        }
       }
     };
-    const timer = window.setInterval(() => {
+    timer = window.setTimeout(() => {
       void poll();
     }, 2000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [scanState]);
 
@@ -390,7 +416,8 @@ export function PeoplePanel({
   }
 
   async function applyEnrollment() {
-    if (!job || !canApplyEnrollment(job)) return;
+    if (!job || !canApplyEnrollment(job) || appliedJobIdsRef.current.has(job.id)) return;
+    appliedJobIdsRef.current.add(job.id);
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -402,6 +429,7 @@ export function PeoplePanel({
         `${result.photos_stored} reference photo${result.photos_stored === 1 ? "" : "s"} enrolled and media recognition started.`,
       );
     } catch (reason) {
+      appliedJobIdsRef.current.delete(job.id);
       setError(reason instanceof Error ? reason.message : "Enrollment could not be applied.");
     } finally {
       setBusy(false);
@@ -591,6 +619,7 @@ export function PeoplePanel({
       setDrafts({});
       setPeople([]);
       setPersonDrafts({});
+      appliedJobIdsRef.current.clear();
       setAutoAppliedJobId(null);
       setConfirmReset(false);
       setNotice(

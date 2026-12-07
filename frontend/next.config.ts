@@ -15,6 +15,7 @@ const CSP = [
 ].join("; ");
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   turbopack: { root: process.cwd() },
   async rewrites() {
     const apiOrigin = process.env.ARCHIVE_API_ORIGIN ?? "http://127.0.0.1:8000";
@@ -30,6 +31,7 @@ const nextConfig: NextConfig = {
       headers: [
         { key: "Content-Security-Policy", value: CSP },
         { key: "X-Content-Type-Options", value: "nosniff" },
+        { key: "X-Frame-Options", value: "DENY" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
         { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
       ],
