@@ -95,18 +95,18 @@ Backend settings and API contract tests use disposable temporary directories und
 For a local demo that keeps the existing ports 8000 and 3000 untouched, use isolated project-local paths and ports:
 
 ```bash
-cd /Users/macbookair/Desktop/iihs_Projects/digup-web/backend
-IIHS_AUTH_DB_PATH=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/stage4d-dev/auth.sqlite \
-IIHS_SETTINGS_PATH=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/stage4d-dev/settings.json \
+cd <repo-root>/backend
+IIHS_AUTH_DB_PATH=<repo-root>/var/stage4d-dev/auth.sqlite \
+IIHS_SETTINGS_PATH=<repo-root>/var/stage4d-dev/settings.json \
 IIHS_DIGUP_ROOTS='' \
-IIHS_DIGUP_INDEX_DIR=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/stage4d-dev/index \
+IIHS_DIGUP_INDEX_DIR=<repo-root>/var/stage4d-dev/index \
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 
 In another terminal:
 
 ```bash
-cd /Users/macbookair/Desktop/iihs_Projects/digup-web/frontend
+cd <repo-root>/frontend
 ARCHIVE_API_ORIGIN=http://127.0.0.1:8001 npm run dev -- --hostname 127.0.0.1 --port 3001
 ```
 

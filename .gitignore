@@ -45,3 +45,7 @@ facial_test/
 # Local backups and migration bundles (never commit)
 backups/
 iihs-migration-bundle*.tar.gz
+
+# Local agent skills
+.agents/skills/
+skills-lock.json

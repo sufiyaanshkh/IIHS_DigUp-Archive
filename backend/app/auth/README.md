@@ -107,8 +107,8 @@ Stop backend processes using the chosen database and make a secure SQLite-aware 
 before upgrading an existing database. To use the project's default auth database:
 
 ```sh
-cd /Users/macbookair/Desktop/iihs_Projects/digup-web/backend
-.venv/bin/python -m app.auth.bootstrap_local --db /Users/macbookair/Desktop/iihs_Projects/digup-web/var/auth.sqlite
+cd <repo-root>/backend
+.venv/bin/python -m app.auth.bootstrap_local --db <repo-root>/var/auth.sqlite
 ```
 
 Enter the display name and email at the prompts, then enter and confirm the password

@@ -8,7 +8,7 @@ opencv-python-headless>=4.10,<6
 # Numeric arrays for OpenCV image and embedding operations.
 numpy>=2,<3
 # Image decoding and EXIF orientation support for enrollment photos.
-Pillow>=11,<13
+Pillow>=11,<14
 # HEIC image decoding through Pillow for enrollment photos.
 pillow-heif>=1.1,<2
 # AES-GCM encryption for stored biometric embeddings and crops.

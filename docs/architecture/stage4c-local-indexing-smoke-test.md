@@ -70,11 +70,11 @@ Run from the project root, in a normal local Terminal session so the original Me
 
 ```bash
 cd backend
-IIHS_AUTH_DB_PATH=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/digup-smoke-test/auth.sqlite \
-IIHS_DIGUP_CLI=/Users/macbookair/Desktop/iihs_Projects/digup-web/backend/engine/DigUp/.build/release/digup \
-IIHS_DIGUP_MODELS=/Users/macbookair/Desktop/iihs_Projects/digup-web/backend/engine/DigUp/Vendor/models \
-IIHS_DIGUP_INDEX_DIR=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/digup-smoke-test/index \
-IIHS_DIGUP_ROOTS=/Users/macbookair/Desktop/iihs_Projects/digup-web/var/digup-smoke-test/media \
+IIHS_AUTH_DB_PATH=<repo-root>/var/digup-smoke-test/auth.sqlite \
+IIHS_DIGUP_CLI=<repo-root>/backend/engine/DigUp/.build/release/digup \
+IIHS_DIGUP_MODELS=<repo-root>/backend/engine/DigUp/Vendor/models \
+IIHS_DIGUP_INDEX_DIR=<repo-root>/var/digup-smoke-test/index \
+IIHS_DIGUP_ROOTS=<repo-root>/var/digup-smoke-test/media \
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8001
 ```
 

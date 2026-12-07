@@ -76,8 +76,8 @@
 2. In your own terminal, run:
 
    ```sh
-   cd /Users/macbookair/Desktop/iihs_Projects/digup-web/backend
-   .venv/bin/python -m app.auth.bootstrap_local --db /Users/macbookair/Desktop/iihs_Projects/digup-web/var/auth.sqlite
+   cd <repo-root>/backend
+   .venv/bin/python -m app.auth.bootstrap_local --db <repo-root>/var/auth.sqlite
    ```
 
 3. Enter your display name and email at the prompts. Enter and confirm a strong

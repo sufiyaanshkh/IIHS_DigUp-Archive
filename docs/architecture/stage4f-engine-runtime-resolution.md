@@ -75,7 +75,7 @@ The test used the original DigUp `IndexService` and `SearchService`; it did not 
 Run from a normal local Terminal, not from a process environment that denies Metal access:
 
 ```sh
-cd /Users/macbookair/Desktop/iihs_Projects/digup-web/backend
+cd <repo-root>/backend
 PYTHONPATH=.:tests .venv/bin/python -m unittest test_archive_api.ArchiveApiIntegrationTests -v
 ```
 
