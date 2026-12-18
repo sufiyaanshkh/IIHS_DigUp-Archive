@@ -1,0 +1,225 @@
+param(
+    [string]$RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$Branch = "feat/eod-hostable-build",
+    [switch]$SkipNpmCi
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Step {
+    param([string]$Message)
+    Write-Host ""
+    Write-Host "==> $Message"
+}
+
+function Invoke-Checked {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = $RepoDir
+    )
+    Push-Location $WorkingDirectory
+    try {
+        & $FilePath @Arguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Command failed with exit code ${LASTEXITCODE}: $FilePath $($Arguments -join ' ')"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+function Wait-Healthz {
+    param(
+        [string]$Url,
+        [int]$TimeoutSeconds = 30
+    )
+    for ($i = 0; $i -lt $TimeoutSeconds; $i++) {
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec 3
+            if ($resp.StatusCode -eq 200) {
+                return $true
+            }
+        } catch {
+            # Retry until timeout
+        }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+function Get-PublicOrigin {
+    param([string]$EnvPath)
+    if (-not (Test-Path $EnvPath)) {
+        return $null
+    }
+    foreach ($line in (Get-Content -Path $EnvPath)) {
+        if ($line -match '^\s*IIHS_PUBLIC_ORIGIN\s*=\s*(.+?)\s*$') {
+            $val = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($val) {
+                return $val.TrimEnd('/')
+            }
+        }
+    }
+    return $null
+}
+
+if (-not (Test-Path $RepoDir)) {
+    throw "Repository directory not found: $RepoDir"
+}
+
+$RepoDir = (Resolve-Path $RepoDir).Path
+$BackendDir = Join-Path $RepoDir "backend"
+$FrontendDir = Join-Path $RepoDir "frontend"
+$VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
+$VenvPip = Join-Path $BackendDir ".venv\Scripts\pip.exe"
+$LogsDir = Join-Path $RepoDir "var\logs"
+
+Push-Location $RepoDir
+try {
+    # ------------------------------------------------------------------
+    # Step 1: Fetch & fast-forward pull
+    # ------------------------------------------------------------------
+    Write-Step "Step 1/7: Syncing git repository ($Branch)"
+    Invoke-Checked -FilePath "git" -Arguments @("fetch", "origin", $Branch)
+    Invoke-Checked -FilePath "git" -Arguments @("pull", "--ff-only", "origin", $Branch)
+
+    $commitSha = (& git rev-parse --short HEAD).Trim()
+    $commitSubject = (& git log -1 --pretty=%s).Trim()
+    Write-Host "Deployed commit: $commitSha - $commitSubject"
+
+    # ------------------------------------------------------------------
+    # Step 2: Safe SQLite backup before touching anything
+    # ------------------------------------------------------------------
+    Write-Step "Step 2/7: Running pre-deploy backup"
+    $backupBat = Join-Path $RepoDir "Backup-Now.bat"
+    if (Test-Path $backupBat) {
+        Invoke-Checked -FilePath "cmd.exe" -Arguments @("/c", $backupBat)
+    } else {
+        Write-Host "Backup-Now.bat not found; skipping backup."
+    }
+
+    # ------------------------------------------------------------------
+    # Step 3: Backend dependencies & RTX CUDA onnxruntime-gpu preservation
+    # ------------------------------------------------------------------
+    Write-Step "Step 3/7: Updating backend dependencies"
+    if (-not (Test-Path $VenvPip)) {
+        throw "Backend virtualenv pip not found at $VenvPip"
+    }
+    Invoke-Checked -FilePath $VenvPip -Arguments @("install", "-r", (Join-Path $BackendDir "requirements.txt"))
+
+    $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+    if ($nvidiaSmi) {
+        & nvidia-smi > $null 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "NVIDIA GPU detected. Checking ONNX Runtime CUDAExecutionProvider..."
+            $hasCuda = ""
+            try {
+                $hasCuda = (& $VenvPython -c "import onnxruntime as ort; print('CUDAExecutionProvider' in ort.get_available_providers())" 2>$null).Trim()
+            } catch {
+                $hasCuda = "False"
+            }
+            if ($hasCuda -ne "True") {
+                Write-Host "CUDAExecutionProvider not active; switching onnxruntime -> onnxruntime-gpu..."
+                & $VenvPip uninstall -y onnxruntime
+                Invoke-Checked -FilePath $VenvPip -Arguments @("install", "onnxruntime-gpu")
+            } else {
+                Write-Host "CUDAExecutionProvider is active."
+            }
+        }
+    }
+
+    # ------------------------------------------------------------------
+    # Step 4: Frontend build BEFORE stopping live services
+    # ------------------------------------------------------------------
+    Write-Step "Step 4/7: Building frontend (live services remain up during build)"
+    if (-not $SkipNpmCi) {
+        Invoke-Checked -FilePath "npm.cmd" -Arguments @("ci") -WorkingDirectory $FrontendDir
+    } else {
+        Write-Host "Skipping npm ci (-SkipNpmCi set)."
+    }
+    Invoke-Checked -FilePath "npx.cmd" -Arguments @("next", "build", "--webpack") -WorkingDirectory $FrontendDir
+
+    # ------------------------------------------------------------------
+    # Step 5: Stop existing backend & frontend processes
+    # ------------------------------------------------------------------
+    Write-Step "Step 5/7: Stopping existing backend and frontend services"
+    $stopBat = Join-Path $RepoDir "Stop-DigUp.bat"
+    if (Test-Path $stopBat) {
+        & cmd.exe /c $stopBat
+    }
+
+    $ports = @(8000, 3000)
+    foreach ($port in $ports) {
+        $listeners = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+        if ($listeners) {
+            $pids = $listeners | Select-Object -ExpandProperty OwningProcess -Unique
+            foreach ($procId in $pids) {
+                if ($procId -gt 0) {
+                    Write-Host "Stopping listener on port $port (PID $procId)..."
+                    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    Start-Sleep -Seconds 2
+
+    # ------------------------------------------------------------------
+    # Step 6: Start detached backend, frontend, and Tailscale Funnel
+    # ------------------------------------------------------------------
+    Write-Step "Step 6/7: Starting detached backend and frontend services"
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+
+    # Prevent GitHub Actions runner from killing detached child processes on job exit
+    $env:RUNNER_TRACKING_ID = ""
+
+    Start-Process `
+        -FilePath $VenvPython `
+        -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000") `
+        -WorkingDirectory $BackendDir `
+        -RedirectStandardOutput (Join-Path $LogsDir "backend.log") `
+        -RedirectStandardError (Join-Path $LogsDir "backend.err.log") `
+        -WindowStyle Hidden
+
+    Start-Process `
+        -FilePath "npm.cmd" `
+        -ArgumentList @("run", "start", "--", "-H", "127.0.0.1", "-p", "3000") `
+        -WorkingDirectory $FrontendDir `
+        -RedirectStandardOutput (Join-Path $LogsDir "frontend.log") `
+        -RedirectStandardError (Join-Path $LogsDir "frontend.err.log") `
+        -WindowStyle Hidden
+
+    $tailscaleCmd = Get-Command "tailscale" -ErrorAction SilentlyContinue
+    if ($tailscaleCmd) {
+        Write-Host "Ensuring Tailscale Funnel is active on port 3000..."
+        & tailscale funnel --bg 3000
+    } else {
+        Write-Host "Tailscale CLI not found on PATH; skipping Funnel check."
+    }
+
+    # ------------------------------------------------------------------
+    # Step 7: Health verification
+    # ------------------------------------------------------------------
+    Write-Step "Step 7/7: Verifying service health (up to 30s)"
+    $backendOk = Wait-Healthz -Url "http://127.0.0.1:8000/healthz" -TimeoutSeconds 30
+    $frontendOk = Wait-Healthz -Url "http://localhost:3000/healthz" -TimeoutSeconds 30
+
+    Write-Host "Backend  (http://127.0.0.1:8000/healthz): $(if ($backendOk) { 'OK' } else { 'FAILED' })"
+    Write-Host "Frontend (http://localhost:3000/healthz): $(if ($frontendOk) { 'OK' } else { 'FAILED' })"
+
+    $publicOrigin = Get-PublicOrigin -EnvPath (Join-Path $RepoDir ".env")
+    if ($publicOrigin) {
+        $publicOk = Wait-Healthz -Url "$publicOrigin/healthz" -TimeoutSeconds 30
+        Write-Host "Public   ($publicOrigin/healthz): $(if ($publicOk) { 'OK' } else { 'WARN (unreachable)' })"
+    }
+
+    if (-not $backendOk -or -not $frontendOk) {
+        Write-Error "Local health check failed. Inspect var\logs\backend.log and var\logs\frontend.log."
+        exit 1
+    }
+
+    Write-Host ""
+    Write-Host "Deploy succeeded at commit $commitSha ($commitSubject)."
+} finally {
+    Pop-Location
+}

@@ -173,3 +173,19 @@ powershell -ExecutionPolicy Bypass -File deploy\Unmount-NetworkDrive.ps1 `
 ```
 - Verifies the target is strictly a symbolic link (refuses to touch regular directories), removes **only** the symbolic link non-recursively, and closes the SMB session (`net use ... /delete`).
 - **Zero files on the remote drive are modified or deleted.**
+
+---
+
+## 7. Automatic Push-to-Deploy via GitHub Actions Self-Hosted Runner
+
+For Vercel/Render-style automatic deploys on every push to `feat/eod-hostable-build` (plus a manual **Run workflow** button in GitHub Actions), install a GitHub Actions Self-Hosted Runner on the Windows workstation:
+
+1. **Register the runner on Windows (once):**
+   - In GitHub, open **Settings → Actions → Runners → New self-hosted runner → Windows (x64)** and follow the download/extract commands into a dedicated folder (e.g. `C:\actions-runner`).
+   - Run `.\config.cmd` using the registration token from GitHub and accept the default labels (`self-hosted, Windows, X64`).
+2. **Install as a Windows Service (survives reboots):**
+   - During `.\config.cmd`, answer **Y** to *"Would you like to run the runner as a service?"* (or run `.\svc.cmd install && .\svc.cmd start` from an Administrator PowerShell).
+3. **Optional custom repo path:**
+   - By default, `.github/workflows/deploy-windows.yml` deploys into `C:\IIHS_DigUp-Archive` (falling back to `$GITHUB_WORKSPACE` if that path does not exist). If your live clone is elsewhere, set the repository Actions variable `DIGUP_REPO_DIR` under **Settings → Secrets and variables → Actions → Variables**.
+
+> **Security note:** Never trigger self-hosted runner workflows on `pull_request` events from untrusted forks. `.github/workflows/deploy-windows.yml` is intentionally restricted to `push` on `feat/eod-hostable-build` and manual `workflow_dispatch`, with `permissions: contents: read`.
