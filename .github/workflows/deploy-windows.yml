@@ -41,6 +41,10 @@ jobs:
 
           $deployScript = Join-Path $repoDir "deploy\Deploy-Windows.ps1"
           if (-not (Test-Path $deployScript)) {
+            & git -C $repoDir fetch origin feat/eod-hostable-build
+            & git -C $repoDir checkout origin/feat/eod-hostable-build -- deploy/Deploy-Windows.ps1
+          }
+          if (-not (Test-Path $deployScript)) {
             throw "Deploy script not found: $deployScript"
           }
 
@@ -99,16 +103,17 @@ jobs:
             } catch {}
           }
 
+          $liveUrlText = if ($publicOrigin) { $publicOrigin } else { '_Not set_' }
           $summary = @(
-            "### Windows Workstation Deploy Summary"
-            ""
-            "| Field | Value |"
-            "| --- | --- |"
-            "| **Branch** | ``$branchName`` |"
-            "| **Commit** | ``$commitSha`` — $commitSubject |"
-            "| **Backend** (`127.0.0.1:8000/healthz`) | $backendStatus |"
-            "| **Frontend** (`localhost:3000/healthz`) | $frontendStatus |"
-            "| **Live URL** | $(if ($publicOrigin) { $publicOrigin } else { '_Not set_' }) ($publicStatus) |"
+            '### Windows Workstation Deploy Summary'
+            ''
+            '| Field | Value |'
+            '| --- | --- |'
+            ('| **Branch** | `{0}` |' -f $branchName)
+            ('| **Commit** | `{0}` - {1} |' -f $commitSha, $commitSubject)
+            ('| **Backend** (`127.0.0.1:8000/healthz`) | {0} |' -f $backendStatus)
+            ('| **Frontend** (`localhost:3000/healthz`) | {0} |' -f $frontendStatus)
+            ('| **Live URL** | {0} ({1}) |' -f $liveUrlText, $publicStatus)
           )
           $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
