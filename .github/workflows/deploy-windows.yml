@@ -39,26 +39,35 @@ jobs:
           }
           Write-Host "Using repository directory: $repoDir"
 
-          $deployScript = Join-Path $repoDir "deploy\Deploy-Windows.ps1"
           & git -C $repoDir fetch origin feat/eod-hostable-build
-          & git -C $repoDir checkout origin/feat/eod-hostable-build -- deploy/Deploy-Windows.ps1
-          if (-not (Test-Path $deployScript)) {
-            throw "Deploy script not found: $deployScript"
+          if ($LASTEXITCODE -ne 0) {
+            throw "git fetch failed with exit code $LASTEXITCODE"
           }
 
-          $scriptArgs = @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", $deployScript,
-            "-RepoDir", $repoDir,
-            "-Branch", "feat/eod-hostable-build"
-          )
-          if ($env:SKIP_NPM_CI -eq "true") {
-            $scriptArgs += "-SkipNpmCi"
-          }
+          $tempScript = Join-Path $env:TEMP "Deploy-Windows.ps1"
+          $deployExit = 1
+          try {
+            & git -C $repoDir show origin/feat/eod-hostable-build:deploy/Deploy-Windows.ps1 | Out-File -FilePath $tempScript -Encoding ascii
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tempScript)) {
+              throw "Failed to extract deploy/Deploy-Windows.ps1 from origin/feat/eod-hostable-build"
+            }
 
-          & powershell @scriptArgs
-          $deployExit = $LASTEXITCODE
+            $scriptArgs = @(
+              "-NoProfile",
+              "-ExecutionPolicy", "Bypass",
+              "-File", $tempScript,
+              "-RepoDir", $repoDir,
+              "-Branch", "feat/eod-hostable-build"
+            )
+            if ($env:SKIP_NPM_CI -eq "true") {
+              $scriptArgs += "-SkipNpmCi"
+            }
+
+            & powershell @scriptArgs
+            $deployExit = $LASTEXITCODE
+          } finally {
+            Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
+          }
 
           # Gather non-secret summary metadata
           $commitSha = (& git -C $repoDir rev-parse --short HEAD 2>$null)

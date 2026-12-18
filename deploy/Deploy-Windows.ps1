@@ -106,12 +106,38 @@ try {
     }
 
     # ------------------------------------------------------------------
-    # Step 3: Backend dependencies & RTX CUDA onnxruntime-gpu preservation
+    # Step 3: Stop existing backend & frontend processes FIRST
+    # (releases all Windows .dll and .node file handles before pip / npm)
     # ------------------------------------------------------------------
-    Write-Step "Step 3/7: Updating backend dependencies"
+    Write-Step "Step 3/7: Stopping existing backend and frontend services"
+    $stopBat = Join-Path $RepoDir "Stop-DigUp.bat"
+    if (Test-Path $stopBat) {
+        & cmd.exe /c $stopBat
+    }
+
+    $ports = @(8000, 3000)
+    foreach ($port in $ports) {
+        $listeners = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+        if ($listeners) {
+            $pids = $listeners | Select-Object -ExpandProperty OwningProcess -Unique
+            foreach ($procId in $pids) {
+                if ($procId -gt 0) {
+                    Write-Host "Stopping listener on port $port (PID $procId)..."
+                    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    Start-Sleep -Seconds 2
+
+    # ------------------------------------------------------------------
+    # Step 4: Backend dependencies & RTX CUDA onnxruntime-gpu preservation
+    # ------------------------------------------------------------------
+    Write-Step "Step 4/7: Updating backend dependencies"
     if (-not (Test-Path $VenvPip)) {
         throw "Backend virtualenv pip not found at $VenvPip"
     }
+
     $reqFile = Join-Path $BackendDir "requirements.txt"
     $hasNvidia = $false
     $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
@@ -135,7 +161,6 @@ try {
         }
     }
 
-    $deferPipInstall = $false
     if ($hasNvidia -and $hasCuda) {
         $tmpReq = Join-Path $env:TEMP "digup-req-gpu.txt"
         try {
@@ -146,47 +171,6 @@ try {
         }
         Write-Host "NVIDIA GPU + onnxruntime-gpu active; skipped CPU onnxruntime to preserve CUDA."
     } else {
-        $deferPipInstall = $true
-        Write-Host "Deferring pip install until after existing backend stops to avoid Windows DLL locks."
-    }
-
-    # ------------------------------------------------------------------
-    # Step 4: Frontend build BEFORE stopping live services
-    # ------------------------------------------------------------------
-    Write-Step "Step 4/7: Building frontend (live services remain up during build)"
-    if (-not $SkipNpmCi) {
-        Invoke-Checked -FilePath "npm.cmd" -Arguments @("ci") -WorkingDirectory $FrontendDir
-    } else {
-        Write-Host "Skipping npm ci (-SkipNpmCi set)."
-    }
-    Invoke-Checked -FilePath "npx.cmd" -Arguments @("next", "build", "--webpack") -WorkingDirectory $FrontendDir
-
-    # ------------------------------------------------------------------
-    # Step 5: Stop existing backend & frontend processes
-    # ------------------------------------------------------------------
-    Write-Step "Step 5/7: Stopping existing backend and frontend services"
-    $stopBat = Join-Path $RepoDir "Stop-DigUp.bat"
-    if (Test-Path $stopBat) {
-        & cmd.exe /c $stopBat
-    }
-
-    $ports = @(8000, 3000)
-    foreach ($port in $ports) {
-        $listeners = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-        if ($listeners) {
-            $pids = $listeners | Select-Object -ExpandProperty OwningProcess -Unique
-            foreach ($procId in $pids) {
-                if ($procId -gt 0) {
-                    Write-Host "Stopping listener on port $port (PID $procId)..."
-                    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    }
-    Start-Sleep -Seconds 2
-
-    if ($deferPipInstall) {
-        Write-Host "Installing backend dependencies now that old backend is stopped..."
         Invoke-Checked -FilePath $VenvPip -Arguments @("install", "-r", $reqFile)
         if ($hasNvidia -and -not $hasCuda) {
             Write-Host "NVIDIA GPU detected without CUDAExecutionProvider; switching onnxruntime -> onnxruntime-gpu..."
@@ -194,6 +178,31 @@ try {
             Invoke-Checked -FilePath $VenvPip -Arguments @("install", "onnxruntime-gpu")
         }
     }
+
+    # ------------------------------------------------------------------
+    # Step 5: Frontend dependencies (lockfile-hash cached) & build
+    # ------------------------------------------------------------------
+    Write-Step "Step 5/7: Building frontend"
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+    $lockFile = Join-Path $FrontendDir "package-lock.json"
+    $lockHashFile = Join-Path $LogsDir "frontend-lock.sha256"
+    $nodeModulesDir = Join-Path $FrontendDir "node_modules"
+
+    if ($SkipNpmCi) {
+        Write-Host "Skipping npm ci (-SkipNpmCi set)."
+    } else {
+        $currentLockHash = (Get-FileHash -Path $lockFile -Algorithm SHA256).Hash
+        $savedLockHash = if (Test-Path $lockHashFile) { (Get-Content -Path $lockHashFile -Raw).Trim() } else { "" }
+        $needNpmCi = (-not (Test-Path $nodeModulesDir)) -or ($currentLockHash -ne $savedLockHash)
+        if ($needNpmCi) {
+            Write-Host "Running npm ci (node_modules missing or package-lock.json changed)..."
+            Invoke-Checked -FilePath "npm.cmd" -Arguments @("ci") -WorkingDirectory $FrontendDir
+            Set-Content -Path $lockHashFile -Value $currentLockHash -Encoding ASCII
+        } else {
+            Write-Host "package-lock.json unchanged ($currentLockHash); skipping npm ci."
+        }
+    }
+    Invoke-Checked -FilePath "npx.cmd" -Arguments @("next", "build", "--webpack") -WorkingDirectory $FrontendDir
 
     # ------------------------------------------------------------------
     # Step 6: Start detached backend, frontend, and Tailscale Funnel
