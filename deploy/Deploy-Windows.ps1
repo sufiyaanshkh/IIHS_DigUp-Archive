@@ -213,21 +213,55 @@ try {
     # Prevent GitHub Actions runner from killing detached child processes on job exit
     $env:RUNNER_TRACKING_ID = ""
 
+    # Silently load .env into the current process environment so child services inherit it
+    $envFile = Join-Path $RepoDir ".env"
+    if (Test-Path $envFile) {
+        foreach ($rawLine in (Get-Content -Path $envFile)) {
+            $line = $rawLine.Trim()
+            if (-not $line -or $line.StartsWith("#")) { continue }
+            $eqIdx = $line.IndexOf("=")
+            if ($eqIdx -lt 1) { continue }
+            $k = $line.Substring(0, $eqIdx).Trim()
+            $v = $line.Substring($eqIdx + 1).Trim()
+            if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+                if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+            }
+            [Environment]::SetEnvironmentVariable($k, $v, "Process")
+        }
+    }
+
+    $backendLog = Join-Path $LogsDir "backend.log"
+    $backendErrLog = Join-Path $LogsDir "backend.err.log"
+    $frontendLog = Join-Path $LogsDir "frontend.log"
+    $frontendErrLog = Join-Path $LogsDir "frontend.err.log"
+
     Start-Process `
         -FilePath $VenvPython `
         -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000") `
         -WorkingDirectory $BackendDir `
-        -RedirectStandardOutput (Join-Path $LogsDir "backend.log") `
-        -RedirectStandardError (Join-Path $LogsDir "backend.err.log") `
+        -RedirectStandardOutput $backendLog `
+        -RedirectStandardError $backendErrLog `
         -WindowStyle Hidden
 
-    Start-Process `
-        -FilePath "npm.cmd" `
-        -ArgumentList @("run", "start", "--", "-H", "127.0.0.1", "-p", "3000") `
-        -WorkingDirectory $FrontendDir `
-        -RedirectStandardOutput (Join-Path $LogsDir "frontend.log") `
-        -RedirectStandardError (Join-Path $LogsDir "frontend.err.log") `
-        -WindowStyle Hidden
+    $nodeCmd = Get-Command "node.exe" -ErrorAction SilentlyContinue
+    $nextBin = Join-Path $FrontendDir "node_modules\next\dist\bin\next"
+    if ($nodeCmd -and (Test-Path $nextBin)) {
+        Start-Process `
+            -FilePath $nodeCmd.Source `
+            -ArgumentList @($nextBin, "start", "-H", "127.0.0.1", "-p", "3000") `
+            -WorkingDirectory $FrontendDir `
+            -RedirectStandardOutput $frontendLog `
+            -RedirectStandardError $frontendErrLog `
+            -WindowStyle Hidden
+    } else {
+        Start-Process `
+            -FilePath "npm.cmd" `
+            -ArgumentList @("run", "start", "--", "-H", "127.0.0.1", "-p", "3000") `
+            -WorkingDirectory $FrontendDir `
+            -RedirectStandardOutput $frontendLog `
+            -RedirectStandardError $frontendErrLog `
+            -WindowStyle Hidden
+    }
 
     $tailscaleCmd = Get-Command "tailscale" -ErrorAction SilentlyContinue
     if ($tailscaleCmd) {
@@ -254,6 +288,14 @@ try {
     }
 
     if (-not $backendOk -or -not $frontendOk) {
+        if ((Test-Path $backendErrLog) -and ((Get-Item $backendErrLog).Length -gt 0)) {
+            Write-Host "--- Last 25 lines of var\logs\backend.err.log ---"
+            Get-Content -Path $backendErrLog -Tail 25 | ForEach-Object { Write-Host $_ }
+        }
+        if ((Test-Path $frontendErrLog) -and ((Get-Item $frontendErrLog).Length -gt 0)) {
+            Write-Host "--- Last 25 lines of var\logs\frontend.err.log ---"
+            Get-Content -Path $frontendErrLog -Tail 25 | ForEach-Object { Write-Host $_ }
+        }
         Write-Error "Local health check failed. Inspect var\logs\backend.log and var\logs\frontend.log."
         exit 1
     }
