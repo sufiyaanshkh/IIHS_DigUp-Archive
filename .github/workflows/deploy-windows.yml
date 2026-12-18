@@ -40,10 +40,8 @@ jobs:
           Write-Host "Using repository directory: $repoDir"
 
           $deployScript = Join-Path $repoDir "deploy\Deploy-Windows.ps1"
-          if (-not (Test-Path $deployScript)) {
-            & git -C $repoDir fetch origin feat/eod-hostable-build
-            & git -C $repoDir checkout origin/feat/eod-hostable-build -- deploy/Deploy-Windows.ps1
-          }
+          & git -C $repoDir fetch origin feat/eod-hostable-build
+          & git -C $repoDir checkout origin/feat/eod-hostable-build -- deploy/Deploy-Windows.ps1
           if (-not (Test-Path $deployScript)) {
             throw "Deploy script not found: $deployScript"
           }

@@ -82,6 +82,12 @@ try {
     # ------------------------------------------------------------------
     Write-Step "Step 1/7: Syncing git repository ($Branch)"
     Invoke-Checked -FilePath "git" -Arguments @("fetch", "origin", $Branch)
+    $dirty = (& git -C $RepoDir status --porcelain --untracked-files=no)
+    if ($dirty) {
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        Write-Host "Local tracked changes detected; saving to git stash (auto-deploy-$stamp)..."
+        Invoke-Checked -FilePath "git" -Arguments @("-C", $RepoDir, "stash", "push", "-m", "auto-deploy-$stamp")
+    }
     Invoke-Checked -FilePath "git" -Arguments @("pull", "--ff-only", "origin", $Branch)
 
     $commitSha = (& git rev-parse --short HEAD).Trim()
