@@ -112,27 +112,42 @@ try {
     if (-not (Test-Path $VenvPip)) {
         throw "Backend virtualenv pip not found at $VenvPip"
     }
-    Invoke-Checked -FilePath $VenvPip -Arguments @("install", "-r", (Join-Path $BackendDir "requirements.txt"))
-
+    $reqFile = Join-Path $BackendDir "requirements.txt"
+    $hasNvidia = $false
     $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
     if ($nvidiaSmi) {
         & nvidia-smi > $null 2>&1
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "NVIDIA GPU detected. Checking ONNX Runtime CUDAExecutionProvider..."
-            $hasCuda = ""
-            try {
-                $hasCuda = (& $VenvPython -c "import onnxruntime as ort; print('CUDAExecutionProvider' in ort.get_available_providers())" 2>$null).Trim()
-            } catch {
-                $hasCuda = "False"
-            }
-            if ($hasCuda -ne "True") {
-                Write-Host "CUDAExecutionProvider not active; switching onnxruntime -> onnxruntime-gpu..."
-                & $VenvPip uninstall -y onnxruntime
-                Invoke-Checked -FilePath $VenvPip -Arguments @("install", "onnxruntime-gpu")
-            } else {
-                Write-Host "CUDAExecutionProvider is active."
-            }
+            $hasNvidia = $true
         }
+    }
+
+    $hasCuda = $false
+    if ($hasNvidia) {
+        Write-Host "NVIDIA GPU detected. Checking ONNX Runtime CUDAExecutionProvider..."
+        try {
+            $cudaOut = (& $VenvPython -c "import onnxruntime as ort; print('CUDAExecutionProvider' in ort.get_available_providers())" 2>$null)
+            if ($cudaOut -and (($cudaOut | Select-Object -Last 1).ToString().Trim() -eq "True")) {
+                $hasCuda = $true
+            }
+        } catch {
+            $hasCuda = $false
+        }
+    }
+
+    $deferPipInstall = $false
+    if ($hasNvidia -and $hasCuda) {
+        $tmpReq = Join-Path $env:TEMP "digup-req-gpu.txt"
+        try {
+            Get-Content -Path $reqFile | Where-Object { $_ -notmatch '^\s*onnxruntime\b' } | Set-Content -Path $tmpReq -Encoding ASCII
+            Invoke-Checked -FilePath $VenvPip -Arguments @("install", "-r", $tmpReq)
+        } finally {
+            Remove-Item -Path $tmpReq -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host "NVIDIA GPU + onnxruntime-gpu active; skipped CPU onnxruntime to preserve CUDA."
+    } else {
+        $deferPipInstall = $true
+        Write-Host "Deferring pip install until after existing backend stops to avoid Windows DLL locks."
     }
 
     # ------------------------------------------------------------------
@@ -169,6 +184,16 @@ try {
         }
     }
     Start-Sleep -Seconds 2
+
+    if ($deferPipInstall) {
+        Write-Host "Installing backend dependencies now that old backend is stopped..."
+        Invoke-Checked -FilePath $VenvPip -Arguments @("install", "-r", $reqFile)
+        if ($hasNvidia -and -not $hasCuda) {
+            Write-Host "NVIDIA GPU detected without CUDAExecutionProvider; switching onnxruntime -> onnxruntime-gpu..."
+            & $VenvPip uninstall -y onnxruntime
+            Invoke-Checked -FilePath $VenvPip -Arguments @("install", "onnxruntime-gpu")
+        }
+    }
 
     # ------------------------------------------------------------------
     # Step 6: Start detached backend, frontend, and Tailscale Funnel
