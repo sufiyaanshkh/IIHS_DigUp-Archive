@@ -46,6 +46,133 @@ test("search sends the selected kinds, mode, scope and result limit", async () =
   }
 });
 
+test("person-aware search sends filters only when supplied", async () => {
+  const { archiveApi } = loadSource("src/lib/archive-api.ts", { "@/lib/auth-api": { authApi: {} } });
+  const originalFetch = global.fetch;
+  const payloads = [];
+  global.fetch = async (_url, init) => {
+    payloads.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ hits: [] }) };
+  };
+  try {
+    await archiveApi.search("meeting", "hybrid", "archive", null, 20, false, undefined, {
+      people: ["person-1", "person-2"],
+      people_mode: "all",
+      exclude_people: ["person-3"],
+      modified_from: "2024-01-01",
+    });
+    await archiveApi.search("", "hybrid", "archive", null, 20, false, undefined, {
+      people: ["person-1"],
+      offset: 20,
+      modified_to: "2024-02-01",
+    });
+    assert.deepEqual(payloads[0], {
+      query: "meeting",
+      mode: "hybrid",
+      scope: "archive",
+      kinds: null,
+      limit: 20,
+      prefix_last: false,
+      people: ["person-1", "person-2"],
+      people_mode: "all",
+      exclude_people: ["person-3"],
+      modified_from: "2024-01-01",
+    });
+    assert.deepEqual(payloads[1].people, ["person-1"]);
+    assert.equal(payloads[1].offset, 20);
+    assert.equal(payloads[1].modified_to, "2024-02-01");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("person filters serialize as URL state and @ mentions are removed from DigUp text", () => {
+  const { parseFaceSearchUrl, replaceFaceSearchUrl, trailingPersonMention, trailingNameToken, removePersonName, personSearchBanner } =
+    loadSource("src/lib/face-search.ts");
+  const state = {
+    people: ["person-1", "person-2"],
+    excludePeople: ["person-3"],
+    peopleMode: "any",
+  };
+  const encoded = replaceFaceSearchUrl("?sort=newest", state);
+  assert.match(encoded, /sort=newest/);
+  assert.deepEqual(parseFaceSearchUrl(`?${encoded}`), state);
+  assert.deepEqual(trailingPersonMention("notes with @Pri"), { query: "notes with", filter: "Pri" });
+  assert.equal(trailingPersonMention("notes @Pri and more"), null);
+  assert.deepEqual(trailingNameToken("conference Pri"), { query: "conference", token: "Pri" });
+  assert.deepEqual(trailingNameToken("Suf"), { query: "", token: "Suf" });
+  assert.equal(trailingNameToken("a"), null);
+  assert.equal(removePersonName("Photos of Priya Sharma from 2024", "Priya Sharma"), "Photos of from 2024");
+  assert.equal(personSearchBanner({ limited_to_top: true, widened_to: 500 }),
+    "Showing matches within the top 500 text results.");
+  assert.equal(personSearchBanner({ limited_to_top: false, widened_to: 120 }), null);
+});
+
+test("people picker stays hidden when the feature is disabled", () => {
+  const { PeopleSearchPicker } = loadSource("src/components/archive/people-search-picker.tsx");
+  assert.equal(PeopleSearchPicker({ enabled: false }), null);
+});
+
+test("the @ people picker supports arrow selection and strips the mention from search text", () => {
+  let hookIndex = 0;
+  const hookValues = [];
+  let queryText = "";
+  let storedQuery = "";
+  let included = [];
+  const { ArchiveToolbar } = loadSource("src/components/archive/archive-toolbar.tsx", {
+    react: {
+      useEffect: () => {},
+      useRef: () => ({ current: false }),
+      useState: (initial) => {
+        const index = hookIndex++;
+        if (!(index in hookValues)) hookValues[index] = initial;
+        return [hookValues[index], (next) => {
+          hookValues[index] = typeof next === "function" ? next(hookValues[index]) : next;
+        }];
+      },
+    },
+    "next/image": { __esModule: true, default: "img" },
+    "next/link": { __esModule: true, default: "a" },
+    "lucide-react": { Activity: "activity", PanelRight: "panel", Search: "search", Settings: "settings", Users: "users", X: "x" },
+    "@hookform/resolvers/zod": { zodResolver: () => () => {} },
+    "react-hook-form": {
+      useForm: () => ({ register: () => ({ ref: () => {}, onChange: () => {} }), control: {},
+        setValue: (_key, value) => { queryText = value; }, formState: { errors: {} } }),
+      useWatch: () => queryText,
+    },
+    "@/components/ui/button": { Button: () => null },
+    "@/lib/search-schema": { searchSchema: {} },
+    "@/store/search-store": {
+      useSearchStore: (selector) => selector({ query: storedQuery, mode: "hybrid",
+        setQuery: (value) => { storedQuery = value; }, setMode: () => {} }),
+    },
+    "@/components/auth/session-actions": { SessionActions: () => null },
+    "@/components/archive/people-search-picker": { PeopleSearchPicker: () => null },
+    "@/lib/face-search": loadSource("src/lib/face-search.ts"),
+  });
+  const options = [
+    { id: "person-1", display_name: "Priya Sharma" },
+    { id: "person-2", display_name: "Prince Rao" },
+  ];
+  const render = () => {
+    hookIndex = 0;
+    return ArchiveToolbar({
+      facesEnabled: true, facePeople: options, selectedPeople: included, excludedPeople: [],
+      onPeopleChange: (people) => { included = people; }, onExcludedPeopleChange: () => {},
+    });
+  };
+  const findInput = (tree) => findElement(tree, (element) => element.props?.["aria-label"] === "Search the archive");
+  let input = findInput(render());
+  input.props.onChange({ target: { value: "photos @Pri" }, nativeEvent: { isComposing: false } });
+  assert.equal(storedQuery, "photos");
+  input = findInput(render());
+  input.props.onKeyDown({ key: "ArrowDown", nativeEvent: { isComposing: false }, preventDefault: () => {} });
+  input = findInput(render());
+  input.props.onKeyDown({ key: "Enter", nativeEvent: { isComposing: false }, preventDefault: () => {} });
+  assert.deepEqual(included, ["person-2"]);
+  assert.equal(queryText, "photos");
+});
+
 test("engine controls send authenticated CSRF-protected requests", async () => {
   const { archiveApi } = loadSource("src/lib/archive-api.ts", {
     "@/lib/auth-api": { authApi: { csrfHeaders: async () => ({ "x-csrf-token": "test-token" }) } },
@@ -88,15 +215,38 @@ test("archive browsing uses the authenticated same-origin API and forwards cance
 });
 
 test("result cards expose the engine score without changing the displayed content", () => {
-  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx");
+  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx", {
+    "next/link": { __esModule: true, default: "a" },
+  });
   const result = { id: "one", name: "sample.pdf", folder: "Archive", kind: "document", score: 2.75 };
   const grid = ResultsGrid({
     results: [result], selectedId: "one", onSelect: () => {}, onNavigate: () => {},
     query: "sample", loading: false, error: null,
   });
-  const button = grid.props.children[0];
+  const button = grid.props.children[0].props.children[0];
   assert.equal(button.props.title, "DigUp ranking score: 2.75");
   assert.match(button.props["aria-label"], /DigUp ranking score 2\.75/);
+});
+
+test("people result chips link to a gallery and submit Not this person feedback", () => {
+  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx", {
+    "next/link": { __esModule: true, default: "a" },
+  });
+  let rejected;
+  const result = { id: "handle-1", name: "sample.jpg", folder: "Archive", kind: "image", score: 1,
+    people: [{ id: "person-1", name: "Synthetic Person" }] };
+  const grid = ResultsGrid({
+    results: [result], selectedId: "", onSelect: () => {}, onNavigate: () => {},
+    query: "meeting", loading: false, error: null, canRejectPersonMatch: true,
+    onRejectPersonMatch: (_item, id) => { rejected = id; },
+  });
+  const article = grid.props.children[0];
+  const link = article.props.children[1].props.children[0].props.children[0];
+  assert.equal(link.props.href, "/people/person-1");
+  const reject = article.props.children[1].props.children[0].props.children[1];
+  assert.equal(reject.props["aria-label"], "Not this person: Synthetic Person");
+  reject.props.onClick();
+  assert.equal(rejected, "person-1");
 });
 
 test("thumbnail failures stay local, recover on URL changes, and preserve result interactions", () => {
@@ -111,6 +261,7 @@ test("thumbnail failures stay local, recover on URL changes, and preserve result
       },
     },
     "next/image": { __esModule: true, default: "img" },
+    "next/link": { __esModule: true, default: "a" },
     "lucide-react": { Image: "image-icon", FileText: "document-icon", Video: "video-icon",
       AudioLines: "audio-icon", Code2: "code-icon", Search: "search-icon" },
   });
@@ -123,7 +274,7 @@ test("thumbnail failures stay local, recover on URL changes, and preserve result
   const grid = () => ResultsGrid({ results, selectedId: "one", onSelect: (item) => { selected = item.id; },
     onNavigate: (item) => { navigated = item.id; }, query: "fixture", loading: false, error: null });
   const renderThumbnail = (card) => {
-    const thumbnail = card.props.children[0].props.children[0];
+    const thumbnail = card.props.children[0].props.children[0].props.children[0];
     assert.equal(typeof thumbnail.type, "function");
     const previous = mountedKeys.get(card.key);
     if (previous !== thumbnail.key) {
@@ -148,16 +299,16 @@ test("thumbnail failures stay local, recover on URL changes, and preserve result
   assert.equal(findElement(first, (node) => node.props?.role === "status").props.children, "Preview unavailable");
   assert.ok(findElement(renderThumbnail(cards[1]), (node) => node.type === "img"));
 
-  cards[0].props.onClick();
+  cards[0].props.children[0].props.onClick();
   assert.equal(selected, "one");
   const buttons = results.map((_, index) => ({ focus: () => { focused = index; } }));
-  cards[0].props.onKeyDown({
+  cards[0].props.children[0].props.onKeyDown({
     key: "ArrowRight", nativeEvent: { isComposing: false }, preventDefault: () => {},
     currentTarget: { parentElement: { querySelectorAll: () => buttons } },
   });
   assert.equal(navigated, "two");
   assert.equal(focused, 1);
-  assert.equal(cards[0].props["aria-pressed"], true);
+  assert.equal(cards[0].props.children[0].props["aria-pressed"], true);
 
   results[0] = { ...results[0], preview_url: "/replacement" };
   cards = grid().props.children;
@@ -169,7 +320,9 @@ test("thumbnail failures stay local, recover on URL changes, and preserve result
 });
 
 test("arrow navigation follows visible grid rows and preserves modified and composing keys", () => {
-  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx");
+  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx", {
+    "next/link": { __esModule: true, default: "a" },
+  });
   const results = Array.from({ length: 5 }, (_, i) => ({
     id: String(i), name: `file${i}`, folder: "Archive", kind: "document", score: 1,
   }));
@@ -187,15 +340,15 @@ test("arrow navigation follows visible grid rows and preserves modified and comp
       ...buttons[index], parentElement: { querySelectorAll: () => buttons },
     }, preventDefault: () => { prevented++; }, ...extra,
   });
-  grid.props.children[1].props.onKeyDown(event(1, "ArrowDown"));
+  grid.props.children[1].props.children[0].props.onKeyDown(event(1, "ArrowDown"));
   assert.equal(selected, "3");
   assert.equal(focused, 3);
-  grid.props.children[3].props.onKeyDown(event(3, "ArrowDown"));
+  grid.props.children[3].props.children[0].props.onKeyDown(event(3, "ArrowDown"));
   assert.equal(selected, "4");
-  grid.props.children[4].props.onKeyDown(event(4, "ArrowUp"));
+  grid.props.children[4].props.children[0].props.onKeyDown(event(4, "ArrowUp"));
   assert.equal(selected, "2");
-  grid.props.children[1].props.onKeyDown(event(1, "ArrowDown", { ctrlKey: true }));
-  grid.props.children[1].props.onKeyDown(event(1, "ArrowDown", { nativeEvent: { isComposing: true } }));
+  grid.props.children[1].props.children[0].props.onKeyDown(event(1, "ArrowDown", { ctrlKey: true }));
+  grid.props.children[1].props.children[0].props.onKeyDown(event(1, "ArrowDown", { nativeEvent: { isComposing: true } }));
   assert.equal(prevented, 3);
 });
 
@@ -209,7 +362,7 @@ test("PDF matches without a page segment preview the first page", () => {
 
 test("the result-limit control reports the selected limit", () => {
   const { ArchiveToolbar } = loadSource("src/components/archive/archive-toolbar.tsx", {
-    react: { useEffect: () => {}, useRef: () => ({ current: false }) },
+    react: { useEffect: () => {}, useRef: () => ({ current: false }), useState: (initial) => [initial, () => {}] },
     "@hookform/resolvers/zod": { zodResolver: () => () => {} },
     "react-hook-form": {
       useForm: () => ({ register: () => ({ ref: () => {} }), control: {}, setValue: () => {}, formState: { errors: {} } }),
@@ -221,6 +374,8 @@ test("the result-limit control reports the selected limit", () => {
       useSearchStore: (selector) => selector({ query: "", mode: "keyword", setQuery: () => {}, setMode: () => {} }),
     },
     "@/components/auth/session-actions": { SessionActions: () => null },
+    "@/components/archive/people-search-picker": { PeopleSearchPicker: () => null },
+    "@/lib/face-search": { trailingPersonMention: () => null },
   });
   let selected;
   const tree = ArchiveToolbar({ resultLimit: 100, onResultLimitChange: (value) => { selected = value; } });
@@ -268,7 +423,7 @@ test("the result-limit control reports the selected limit", () => {
 test("Escape clears the focused search without intercepting IME composition", () => {
   const changes = [];
   const { ArchiveToolbar } = loadSource("src/components/archive/archive-toolbar.tsx", {
-    react: { useEffect: () => {}, useRef: () => ({ current: false }) },
+    react: { useEffect: () => {}, useRef: () => ({ current: false }), useState: (initial) => [initial, () => {}] },
     "@hookform/resolvers/zod": { zodResolver: () => () => {} },
     "react-hook-form": {
       useForm: () => ({ register: () => ({ ref: () => {} }), control: {},
@@ -282,6 +437,8 @@ test("Escape clears the focused search without intercepting IME composition", ()
         setQuery: (value) => changes.push(value), setMode: () => {} }),
     },
     "@/components/auth/session-actions": { SessionActions: () => null },
+    "@/components/archive/people-search-picker": { PeopleSearchPicker: () => null },
+    "@/lib/face-search": { trailingPersonMention: () => null },
   });
   const tree = ArchiveToolbar({ resultLimit: 100 });
   function find(element) {
@@ -304,7 +461,7 @@ test("Escape clears the focused search without intercepting IME composition", ()
 test("IME composition does not submit intermediate searches", () => {
   const changes = [];
   const { ArchiveToolbar } = loadSource("src/components/archive/archive-toolbar.tsx", {
-    react: { useEffect: () => {}, useRef: () => ({ current: false }) },
+    react: { useEffect: () => {}, useRef: () => ({ current: false }), useState: (initial) => [initial, () => {}] },
     "@hookform/resolvers/zod": { zodResolver: () => () => {} },
     "react-hook-form": {
       useForm: () => ({ register: () => ({ ref: () => {}, onChange: () => {} }),
@@ -318,6 +475,8 @@ test("IME composition does not submit intermediate searches", () => {
         setQuery: (value) => changes.push(value), setMode: () => {} }),
     },
     "@/components/auth/session-actions": { SessionActions: () => null },
+    "@/components/archive/people-search-picker": { PeopleSearchPicker: () => null },
+    "@/lib/face-search": { trailingPersonMention: () => null },
   });
   const input = findElement(ArchiveToolbar({ resultLimit: 100 }),
     (element) => element.props?.["aria-label"] === "Search the archive");
@@ -329,7 +488,7 @@ test("IME composition does not submit intermediate searches", () => {
 });
 
 test("selecting a file-kind filter runs a filtered engine query", async () => {
-  const states = ["document", "archive", null, true, false, false, "saffron", 50];
+  const states = ["document", "archive", null, true, false, false, "saffron", 50, true];
   const queries = [];
   let searchArgs;
   const shell = loadSource("src/components/archive/archive-shell.tsx", {
@@ -350,18 +509,43 @@ test("selecting a file-kind filter runs a filtered engine query", async () => {
       },
     },
     "@/components/archive/archive-toolbar": {},
+    "@/components/archive/archive-filter-bar": { ArchiveFilterBar: () => null },
+    "@/components/archive/use-archive-selection": {
+      useArchiveSelection: () => ({
+        selectedIds: new Set(),
+        selectedItems: [],
+        toggleSelect: () => {},
+        removeSelected: () => {},
+        clearSelection: () => {},
+        lightboxIndex: null,
+        lightboxResult: null,
+        setLightboxIndex: () => {},
+        openLightboxForResult: () => {},
+        closeLightbox: () => {},
+        compareOpen: false,
+        setCompareOpen: () => {},
+      }),
+    },
     "@/components/archive/archive-section-nav": { ArchiveSectionNav: () => null },
     "@/components/archive/preview-pane": {},
     "@/components/archive/results-grid": {},
     "@/components/archive/result-filters": {},
+    "@/components/archive/people-filters": {},
     "@/components/archive/status-bar": {},
     "@/lib/archive-api": {
       archiveApi: { search: (...args) => { searchArgs = args; } },
       ArchiveApiError: class ArchiveApiError extends Error {},
     },
     "@/lib/archive-types": types,
+    "@/lib/faces-api": { facesApi: { status: () => {}, searchPeople: () => {} } },
+    "@/lib/face-search": {
+      parseFaceSearchUrl: () => ({ people: [], excludePeople: [], peopleMode: "all" }),
+      replaceFaceSearchUrl: () => "",
+      personSearchBanner: () => null,
+    },
     "@/store/search-store": {
-      useSearchStore: (selector) => selector({ query: "saffron", mode: "keyword", setQuery: () => {} }),
+      useSearchStore: (selector) => selector({ query: "saffron", mode: "keyword", setQuery: () => {},
+        people: [], excludePeople: [], peopleMode: "all", setPeople: () => {}, setExcludePeople: () => {}, setPeopleMode: () => {} }),
     },
   });
   shell.ArchiveShell({ user: { role: "ARCHIVE_OPERATOR" } });
@@ -374,8 +558,8 @@ test("selecting a file-kind filter runs a filtered engine query", async () => {
 
 function renderSearch({ query = "", settled = "", mode = "hybrid", filter = "all", showWeaker = false, limit = 50,
                         responses = new Map(), search = () => {}, setQuery = () => {} } = {}) {
-  const expanded = showWeaker ? JSON.stringify([query.trim(), mode, "archive", filter, limit]) : null;
-  const states = [filter, "archive", null, true, false, expanded, settled, limit];
+  const expanded = showWeaker ? JSON.stringify([query.trim(), mode, "archive", filter, limit, [], [], "all", ""]) : null;
+  const states = [filter, "archive", null, true, false, expanded, settled, limit, true];
   const queries = [];
   const effects = [];
   const shell = loadSource("src/components/archive/archive-shell.tsx", {
@@ -395,14 +579,39 @@ function renderSearch({ query = "", settled = "", mode = "hybrid", filter = "all
       },
     },
     "@/components/archive/archive-toolbar": { ArchiveToolbar: function ArchiveToolbar() {} },
+    "@/components/archive/archive-filter-bar": { ArchiveFilterBar: function ArchiveFilterBar() {} },
+    "@/components/archive/use-archive-selection": {
+      useArchiveSelection: () => ({
+        selectedIds: new Set(),
+        selectedItems: [],
+        toggleSelect: () => {},
+        removeSelected: () => {},
+        clearSelection: () => {},
+        lightboxIndex: null,
+        lightboxResult: null,
+        setLightboxIndex: () => {},
+        openLightboxForResult: () => {},
+        closeLightbox: () => {},
+        compareOpen: false,
+        setCompareOpen: () => {},
+      }),
+    },
     "@/components/archive/archive-section-nav": { ArchiveSectionNav: function ArchiveSectionNav() {} },
     "@/components/archive/preview-pane": { PreviewPane: function PreviewPane() {} },
     "@/components/archive/results-grid": { ResultsGrid: function ResultsGrid() {} },
     "@/components/archive/result-filters": { ResultFilters: function ResultFilters() {} },
+    "@/components/archive/people-filters": { PeopleFilters: function PeopleFilters() {} },
     "@/components/archive/status-bar": { StatusBar: function StatusBar() {} },
     "@/lib/archive-api": { archiveApi: { search }, ArchiveApiError: class ArchiveApiError extends Error {} },
     "@/lib/archive-types": types,
-    "@/store/search-store": { useSearchStore: (selector) => selector({ query, mode, setQuery }) },
+    "@/lib/faces-api": { facesApi: { status: () => {}, searchPeople: () => {} } },
+    "@/lib/face-search": {
+      parseFaceSearchUrl: () => ({ people: [], excludePeople: [], peopleMode: "all" }),
+      replaceFaceSearchUrl: () => "",
+      personSearchBanner: () => null,
+    },
+    "@/store/search-store": { useSearchStore: (selector) => selector({ query, mode, setQuery,
+      people: [], excludePeople: [], peopleMode: "all", setPeople: () => {}, setExcludePeople: () => {}, setPeopleMode: () => {} }) },
   });
   return { tree: shell.ArchiveShell({ user: { role: "ARCHIVE_OPERATOR" } }), queries, effects };
 }
@@ -437,7 +646,7 @@ test("filter counts use the unfiltered strong prefix and preserve filtered resul
   const filtered = renderSearch({ query: "cat", settled: "cat", filter: "document", responses }).tree;
   const counts = { all: 5, screenshot: 1, image: 1, document: 2, video: 1, audio: 0 };
   for (const tree of [all, filtered]) {
-    assert.deepEqual(findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts, counts);
+    assert.deepEqual(findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts, counts);
   }
   assert.deepEqual(findElement(all, (item) => item.type?.name === "ResultsGrid").props.results.map((item) => item.id),
     ["screen", "image", "pdf", "doc", "video"]);
@@ -458,7 +667,7 @@ test("filter counts respect empty, weak-only and full strong boundaries", () => 
   ]) {
     const responses = new Map([[key, { data: { hits: responseHits, strong, meaning: true } }]]);
     const { tree } = renderSearch({ query: "cat", settled: "cat", responses });
-    const counts = findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts;
+    const counts = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts;
     assert.deepEqual([counts.image, counts.audio], expected);
     assert.equal(counts.all, strong);
   }
@@ -472,7 +681,7 @@ test("unavailable unfiltered responses do not display stale filter counts", () =
                                       data: { hits: [hit], strong: 1 } }]) {
     const responses = new Map(response ? [[key, response]] : []);
     const { tree } = renderSearch({ query: "cat", settled: "cat", filter: "image", responses });
-    const counts = findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts;
+    const counts = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts;
     assert.equal(counts.image, 0);
     if (response) {
       assert.equal(findElement(tree, (item) => item.type?.name === "StatusBar").props.searchError,
@@ -497,10 +706,13 @@ test("filter counts and tooltip use the selected result limit", () => {
     const { tree, queries } = renderSearch({
       query: "cat", settled: "cat", limit, responses, search: (...args) => { searchArgs = args; },
     });
-    const props = findElement(tree, (item) => item.type?.name === "ResultFilters").props;
+    const props = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props;
     assert.equal(props.counts.image, limit);
     assert.equal(props.limit, limit);
-    assert.match(ResultFilters(props).props.title, new RegExp(`strong.*${limit}.*unfiltered`, "i"));
+    assert.match(
+      ResultFilters({ active: props.activeKind, counts: props.counts, limit: props.limit, onChange: props.onKindChange }).props.title,
+      new RegExp(`strong.*${limit}.*unfiltered`, "i"),
+    );
     const query = queries.find((entry) => JSON.stringify(entry.queryKey) === key);
     query.queryFn({ signal: undefined });
     assert.deepEqual(searchArgs, ["cat", "hybrid", "archive", null, limit, false, undefined]);
@@ -508,7 +720,9 @@ test("filter counts and tooltip use the selected result limit", () => {
 });
 
 test("desktop example searches populate the query and use the existing search flow", () => {
-  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx");
+  const { ResultsGrid } = loadSource("src/components/archive/results-grid.tsx", {
+    "next/link": { __esModule: true, default: "a" },
+  });
   let selected = "";
   const { tree } = renderSearch({ setQuery: (value) => { selected = value; } });
   const grid = findElement(tree, (item) => item.type?.name === "ResultsGrid");
@@ -541,7 +755,7 @@ test("live prefix starts immediately, final search waits 120 ms and empty querie
   const originalWindow = global.window;
   global.window = { setTimeout: (_, ms) => { delay = ms; return 123; }, clearTimeout: (id) => { cleared = id; } };
   try {
-    const cleanup = first.effects[0]();
+    const cleanup = first.effects[2]();
     assert.equal(delay, 120);
     cleanup();
     assert.equal(cleared, 123);

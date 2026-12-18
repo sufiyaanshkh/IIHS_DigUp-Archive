@@ -1,3 +1,11 @@
+import type { QueryClient } from "@tanstack/react-query";
+
+let authQueryClient: QueryClient | undefined;
+
+export function registerAuthQueryClient(queryClient: QueryClient) {
+  authQueryClient = queryClient;
+}
+
 export type AuthSession = {
   id: string;
   display_name: string;
@@ -38,12 +46,15 @@ export const authApi = {
     if (!response.ok) throw new AuthApiError(response.status, "Account could not be created. Check your details or contact an administrator.");
   },
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
-    const headers = await this.csrfHeaders();
-    const response = await fetch("/auth/local/change-password", {
+    const send = (headers: Record<string, string>) => fetch("/auth/local/change-password", {
       method: "POST", credentials: "same-origin",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
     });
+    let response = await send(await this.csrfHeaders());
+    if (response.status === 403) {
+      response = await send(await this.refreshCsrfHeaders());
+    }
     if (!response.ok) throw new AuthApiError(response.status, "Password could not be changed. Check your current password.");
   },
   async session(): Promise<AuthSession> {
@@ -52,17 +63,29 @@ export const authApi = {
     return { ...await response.json() as Omit<AuthSession, "csrfToken">,
       csrfToken: response.headers.get("x-csrf-token") ?? "" };
   },
-  async logout(csrfToken: string): Promise<void> {
-    const response = await fetch("/auth/logout", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "X-CSRF-Token": csrfToken },
-    });
-    if (!response.ok) throw new AuthApiError(response.status, "Sign out could not be completed.");
-  },
-  async csrfHeaders(): Promise<Record<string, string>> {
+  async refreshCsrfHeaders(): Promise<Record<string, string>> {
     const session = await this.session();
+    authQueryClient?.setQueryData(["auth-session"], session);
     if (!session.csrfToken) throw new AuthApiError(403, "The session did not provide a CSRF token.");
     return { "X-CSRF-Token": session.csrfToken };
+  },
+  async logout(csrfToken?: string): Promise<void> {
+    const send = (headers: Record<string, string>) => fetch("/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers,
+    });
+    const initialHeaders = csrfToken ? { "X-CSRF-Token": csrfToken } : await this.csrfHeaders();
+    let response = await send(initialHeaders);
+    if (response.status === 403) {
+      response = await send(await this.refreshCsrfHeaders());
+    }
+    if (!response.ok) throw new AuthApiError(response.status, "Sign out could not be completed.");
+    authQueryClient?.removeQueries({ queryKey: ["auth-session"] });
+  },
+  async csrfHeaders(): Promise<Record<string, string>> {
+    const cached = authQueryClient?.getQueryData<AuthSession>(["auth-session"]);
+    if (cached?.csrfToken) return { "X-CSRF-Token": cached.csrfToken };
+    return this.refreshCsrfHeaders();
   },
 };

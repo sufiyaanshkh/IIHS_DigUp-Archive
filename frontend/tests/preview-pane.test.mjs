@@ -46,7 +46,7 @@ test("document excerpts expand and collapse without changing photography details
   assert.ok(find(photo, (node) => node.props?.["aria-label"] === "Photography metadata"));
 });
 
-  function renderFixture(result, players = {}) {
+  function renderFixture(result, players = {}, extra = {}) {
     const states = [];
     let stateIndex = 0;
     let refIndex = 0;
@@ -69,7 +69,7 @@ test("document excerpts expand and collapse without changing photography details
       stateIndex = 0;
       refIndex = 0;
       return PreviewPane({ result, metadataLoading: false, metadataError: null,
-                           imageMetadataLoading: false, imageMetadataError: null });
+                           imageMetadataLoading: false, imageMetadataError: null, ...extra });
     };
   }
 
@@ -175,4 +175,18 @@ test("document excerpts expand and collapse without changing photography details
     tree = render();
     find(tree, (node) => node.props?.children === "Go").props.onClick();
     assert.equal(audio.currentTime, 12);
+  });
+
+  test("face boxes can be shown by name without exposing scores", () => {
+    const render = renderFixture({ id: "image", name: "sample.jpg", folder: "Archive", kind: "image",
+      preview_url: "/preview" }, {}, {
+      faceOverlayEnabled: true,
+      faces: [{ person_id: "person-1", name: "Synthetic Person", bbox: [0.1, 0.2, 0.3, 0.4], frame_ms: null }],
+    });
+    let tree = render();
+    find(tree, (node) => node.type === "button" && node.props.children === "Show face boxes").props.onClick();
+    tree = render();
+    assert.ok(find(tree, (node) => node.type === "svg" && node.props["aria-label"] === "Recognized face locations"));
+    assert.ok(find(tree, (node) => node.type === "rect" && node.props.x === 0.1));
+    assert.ok(find(tree, (node) => node.type === "text" && node.props.children === "Synthetic Person"));
   });

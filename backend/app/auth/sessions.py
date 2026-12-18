@@ -50,19 +50,29 @@ def load_session(connection: sqlite3.Connection, cookie: str | None) -> tuple[sq
     if len(secret) > 128:
         return None
     row = connection.execute(
-        "SELECT s.id AS session_id, s.session_secret_hash, s.expires_at, s.revoked_at, "
+        "SELECT s.id AS session_id, s.session_secret_hash, s.expires_at, s.revoked_at,s.last_seen_at, "
         "u.id, u.email, u.display_name, u.role, u.status, "
         "COALESCE(c.must_change_password, 0) AS must_change_password FROM sessions s "
         "JOIN users u ON u.id=s.user_id LEFT JOIN local_credentials c ON c.user_id=u.id "
         "WHERE s.id=?", (sid,),
     ).fetchone()
-    if row is None or row["revoked_at"] or row["expires_at"] <= utc_iso():
+    if row is None:
+        return None
+    if row["revoked_at"] or row["expires_at"] <= utc_iso():
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_handles'"
+        ).fetchone() is not None:
+            connection.execute("DELETE FROM media_handles WHERE session_id=?", (sid,))
         return None
     if not hmac.compare_digest(row["session_secret_hash"], hashlib.sha256(secret.encode()).hexdigest()):
         return None
     if row["status"] != "ACTIVE":
         return None
-    connection.execute("UPDATE sessions SET last_seen_at=? WHERE id=?", (utc_iso(), sid))
+    now = datetime.now(timezone.utc)
+    connection.execute(
+        "UPDATE sessions SET last_seen_at=? WHERE id=? AND last_seen_at<=?",
+        (utc_iso(now), sid, utc_iso(now - timedelta(seconds=60))),
+    )
     return row, secret
 
 

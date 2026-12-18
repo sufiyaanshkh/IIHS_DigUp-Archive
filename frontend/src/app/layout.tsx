@@ -14,8 +14,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body>
+    <html lang="en" className="overflow-x-clip">
+      <body className="min-h-dvh overflow-x-clip bg-background text-foreground antialiased">
         <Providers>{children}</Providers>
       </body>
     </html>

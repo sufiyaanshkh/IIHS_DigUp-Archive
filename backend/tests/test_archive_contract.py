@@ -72,12 +72,18 @@ class ArchiveContractTests(unittest.TestCase):
             "/api/indexing/stop": {"post"},
             "/api/indexing/backfill": {"post"},
             "/api/media/{handle}": {"get"},
+            "/api/media/{handle}/similar": {"get"},
+            "/api/media/{handle}/faces": {"get"},
+            "/api/media/{handle}/faces/{person_id}/reject": {"post"},
             "/api/media/{handle}/image-metadata": {"get"},
             "/api/media/{handle}/checksum": {"get"},
             "/api/media/{handle}/preview": {"get"},
             "/api/media/{handle}/frame": {"get"},
+            "/api/media/{handle}/storyboard": {"get"},
             "/api/media/{handle}/download": {"get"},
             "/api/media/{handle}/stream": {"get"},
+            "/api/media/{handle}/open-local": {"post"},
+            "/api/archive/upload": {"post"},
             "/api/settings": {"get"},
             "/api/settings/general": {"get"},
             "/api/settings/folders": {"get"},
@@ -100,6 +106,28 @@ class ArchiveContractTests(unittest.TestCase):
             "/api/admin/users/{user_id}/temporary-password": {"post"},
             "/api/admin/audit": {"get"},
             "/api/admin/registration": {"get", "put"},
+            "/api/catalog/status": {"get"},
+            "/api/catalog/overview": {"get"},
+            "/api/catalog/drives/{drive_id}": {"get", "patch"},
+            "/api/catalog/import": {"post"},
+            "/api/catalog/folders/{folder_id}": {"patch"},
+            "/api/catalog/ssds": {"get"},
+            "/api/catalog/ssds/{ssd_id}": {"patch"},
+            "/api/catalog/export.csv": {"get"},
+            "/api/catalog/projects": {"get"},
+            "/api/catalog/projects/{slug}": {"get"},
+            "/api/catalog/offline-search": {"get"},
+            "/api/catalog/saved-filters": {"get", "post"},
+            "/api/catalog/saved-filters/{filter_id}": {"delete"},
+            "/api/catalog/timeline": {"get"},
+            "/api/catalog/places": {"get"},
+            "/api/catalog/duplicates": {"get"},
+            "/api/catalog/reclassify": {"post"},
+            "/api/catalog/equipment": {"get"},
+            "/api/catalog/import-equipment": {"post"},
+            "/api/catalog/equipment/{item_id}": {"patch"},
+            "/api/catalog/equipment/{item_id}/verify": {"post"},
+            "/api/catalog/equipment/export.csv": {"get"},
         }
         self.assertEqual({path: set(ops) for path, ops in paths.items() if path.startswith("/api/")}, expected)
         status = specification["components"]["schemas"]["IndexingStatus"]
@@ -136,7 +164,7 @@ class ArchiveContractTests(unittest.TestCase):
             start = frontend_types.index(f"export type {type_name} = {{")
             end = frontend_types.index("};", start)
             block = frontend_types[start:end]
-            return {line.strip().split(":", 1)[0] for line in block.splitlines()
+            return {line.strip().split(":", 1)[0].removesuffix("?") for line in block.splitlines()
                     if ":" in line and not line.lstrip().startswith("//")}
 
         frontend_hit_fields = declared_fields("SearchHit")
@@ -609,9 +637,9 @@ class ArchiveContractTests(unittest.TestCase):
             self.assertEqual(response.headers["x-content-type-options"], "nosniff")
             self.assertEqual(client.get(url, headers={"x-test-session": "owner", "range": "bytes=999-"}).status_code, 416)
             adapter.settings = replace(adapter.settings, excluded_extensions=("mp4",))
-            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 403)
+            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 404)
             adapter.settings = replace(adapter.settings, excluded_extensions=(), roots=())
-            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 403)
+            self.assertEqual(client.get(url, headers={"x-test-session": "owner"}).status_code, 404)
             adapter.settings = replace(adapter.settings, roots=(self.root,))
             image = adapter._register_hit({"path": str(video), "kind": "image", "info": {}}, "owner")
             self.assertEqual(client.get(f"/api/media/{image['id']}/stream",

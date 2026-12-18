@@ -22,11 +22,11 @@ export function ResultFilters({ active, counts, limit, onChange }: Props) {
             variant={selected ? "default" : "ghost"}
             size="small"
             aria-pressed={selected}
-            onClick={() => onChange(id)}
-            className={`min-h-10 shrink-0 gap-1.5 rounded-full px-3 text-sm ${selected ? "" : "text-ink/75"}`}
+            onClick={() => onChange(selected && id !== "all" ? "all" : id)}
+            className={`h-9 shrink-0 gap-1.5 rounded-md px-3 text-sm font-medium ${selected ? "border border-brick" : "border border-transparent text-ink/75 hover:border-rule-grey/45 hover:bg-sand-light/80 hover:text-ink"}`}
           >
             <span>{label}</span>
-            {id !== "all" && counts[id] > 0 ? <span className={selected ? "opacity-75" : "text-ink/45"}>{counts[id]}</span> : null}
+            {id !== "all" && counts[id] > 0 ? <span className={`font-mono text-xs tabular-nums ${selected ? "text-white/80" : "text-ink/50"}`}>{counts[id]}</span> : null}
           </Button>
         );
       })}

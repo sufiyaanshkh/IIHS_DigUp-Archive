@@ -1,0 +1,117 @@
+name: Deploy to Windows Workstation
+
+on:
+  push:
+    branches:
+      - feat/eod-hostable-build
+  workflow_dispatch:
+    inputs:
+      skip_npm_ci:
+        description: "Skip npm ci (faster deploy when package-lock.json is unchanged)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-windows-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 20
+    steps:
+      - name: Deploy IIHS Media Archive to Windows host
+        shell: powershell
+        env:
+          RUNNER_TRACKING_ID: ""
+          CONFIGURED_REPO_DIR: ${{ vars.DIGUP_REPO_DIR }}
+          SKIP_NPM_CI: ${{ inputs.skip_npm_ci || false }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $repoDir = if ($env:CONFIGURED_REPO_DIR) { $env:CONFIGURED_REPO_DIR } else { "C:\IIHS_DigUp-Archive" }
+          if (-not (Test-Path $repoDir)) {
+            $repoDir = $env:GITHUB_WORKSPACE
+          }
+          Write-Host "Using repository directory: $repoDir"
+
+          $deployScript = Join-Path $repoDir "deploy\Deploy-Windows.ps1"
+          if (-not (Test-Path $deployScript)) {
+            throw "Deploy script not found: $deployScript"
+          }
+
+          $scriptArgs = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", $deployScript,
+            "-RepoDir", $repoDir,
+            "-Branch", "feat/eod-hostable-build"
+          )
+          if ($env:SKIP_NPM_CI -eq "true") {
+            $scriptArgs += "-SkipNpmCi"
+          }
+
+          & powershell @scriptArgs
+          $deployExit = $LASTEXITCODE
+
+          # Gather non-secret summary metadata
+          $commitSha = (& git -C $repoDir rev-parse --short HEAD 2>$null)
+          $commitSubject = (& git -C $repoDir log -1 --pretty=%s 2>$null)
+          $branchName = "feat/eod-hostable-build"
+
+          $backendStatus = "FAILED"
+          try {
+            if ((Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:8000/healthz" -TimeoutSec 3).StatusCode -eq 200) {
+              $backendStatus = "OK (200)"
+            }
+          } catch {}
+
+          $frontendStatus = "FAILED"
+          try {
+            if ((Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3000/healthz" -TimeoutSec 3).StatusCode -eq 200) {
+              $frontendStatus = "OK (200)"
+            }
+          } catch {}
+
+          $publicOrigin = $null
+          $envFile = Join-Path $repoDir ".env"
+          if (Test-Path $envFile) {
+            foreach ($line in (Get-Content -Path $envFile)) {
+              if ($line -match '^\s*IIHS_PUBLIC_ORIGIN\s*=\s*(.+?)\s*$') {
+                $val = $Matches[1].Trim().Trim('"').Trim("'")
+                if ($val) { $publicOrigin = $val.TrimEnd('/') }
+                break
+              }
+            }
+          }
+
+          $publicStatus = "Not configured"
+          if ($publicOrigin) {
+            $publicStatus = "Unreachable"
+            try {
+              if ((Invoke-WebRequest -UseBasicParsing -Uri "$publicOrigin/healthz" -TimeoutSec 5).StatusCode -eq 200) {
+                $publicStatus = "OK (200)"
+              }
+            } catch {}
+          }
+
+          $summary = @(
+            "### Windows Workstation Deploy Summary"
+            ""
+            "| Field | Value |"
+            "| --- | --- |"
+            "| **Branch** | ``$branchName`` |"
+            "| **Commit** | ``$commitSha`` — $commitSubject |"
+            "| **Backend** (`127.0.0.1:8000/healthz`) | $backendStatus |"
+            "| **Frontend** (`localhost:3000/healthz`) | $frontendStatus |"
+            "| **Live URL** | $(if ($publicOrigin) { $publicOrigin } else { '_Not set_' }) ($publicStatus) |"
+          )
+          $summary -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          if ($deployExit -ne 0) {
+            exit $deployExit
+          }

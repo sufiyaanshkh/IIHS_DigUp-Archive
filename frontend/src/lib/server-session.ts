@@ -16,7 +16,7 @@ export async function readServerSession(): Promise<AuthenticatedUser | null> {
   const cookie = (await cookies()).get(SESSION_COOKIE);
   if (!cookie) return null;
 
-  const apiOrigin = process.env.ARCHIVE_API_ORIGIN ?? "http://127.0.0.1:8000";
+  const apiOrigin = (process.env.ARCHIVE_API_ORIGIN ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
   const response = await fetch(`${apiOrigin}/auth/session`, {
     headers: { Cookie: `${SESSION_COOKIE}=${cookie.value}` },
     cache: "no-store",

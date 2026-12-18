@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.*.example
 
 # Python
 __pycache__/
@@ -37,3 +38,14 @@ frontend/screenshots/
 
 # Build
 .build/
+
+# Local face test data (keep outside repo)
+facial_test/
+
+# Local backups and migration bundles (never commit)
+backups/
+iihs-migration-bundle*.tar.gz
+
+# Local agent skills
+.agents/skills/
+skills-lock.json

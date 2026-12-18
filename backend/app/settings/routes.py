@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import shutil
+import sqlite3
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.auth.authorization import AuthenticatedSession, active_session, current_session, require_csrf, require_roles
+from app.auth.authorization import (
+    AuthenticatedSession, active_session, current_session, require_csrf, require_roles,
+)
+from app.auth.database import get_db
 from app.auth.action_audit import audit_action
 from app.engine.supervisor import DigUpTimeout, DigUpUnavailable
 from app.settings.browser import DirectoryUnavailable
@@ -29,7 +33,7 @@ def _settings(request: Request) -> SettingsService:
 
 async def _apply(request: Request) -> None:
     settings = _settings(request)
-    audit_action(request, active_session(request), "archive.settings_changed")
+    audit_action(request, request.state.authenticated_session, "archive.settings_changed")
     try:
         await request.app.state.digup.configure(settings.engine_settings())
     except (DigUpTimeout, DigUpUnavailable) as exc:
@@ -51,6 +55,9 @@ def read_folders(request: Request):
     return _settings(request).folders()
 
 
+from app.indexing.watcher import maybe_start_auto_indexing
+
+
 @router.post("/folders/roots")
 async def add_folder_root(body: DirectorySelection, request: Request,
                           _csrf: None = Depends(require_csrf)):
@@ -62,12 +69,28 @@ async def add_folder_root(body: DirectorySelection, request: Request,
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await _apply(request)
+    await maybe_start_auto_indexing(getattr(request.app.state, "digup", None))
     return result
 
 
+def _optional_db(request: Request):
+    existing = getattr(request.state, "auth_db", None)
+    if existing is not None:
+        yield existing
+        return
+    if not hasattr(request.app.state, "db_path"):
+        yield None
+        return
+    yield from get_db(request)
+
+
 @router.post("/folders/native-roots")
-async def add_native_folder_roots(request: Request, _csrf: None = Depends(require_csrf),
-                                  session: AuthenticatedSession = Depends(current_session)):
+async def add_native_folder_roots(
+    request: Request,
+    _csrf: None = Depends(require_csrf),
+    session: AuthenticatedSession = Depends(current_session),
+    db: sqlite3.Connection | None = Depends(_optional_db),
+):
     try:
         if request.client is None or not ipaddress.ip_address(request.client.host).is_loopback:
             raise HTTPException(status_code=403, detail="Native folder selection is available locally only")
@@ -77,15 +100,18 @@ async def add_native_folder_roots(request: Request, _csrf: None = Depends(requir
         selected = await asyncio.to_thread(choose_folders, request.app.state.settings.public_origin)
         if not selected:
             return {"cancelled": True, "folders": _settings(request).folders()}
-        renewed = require_roles("SUPER_ADMIN", "ADMIN", "ARCHIVE_OPERATOR")(current_session(active_session(request)))
+        renewed_session = active_session(request, db) if db is not None else active_session(request)
+        renewed = require_roles("SUPER_ADMIN", "ADMIN", "ARCHIVE_OPERATOR")(current_session(renewed_session))
         if renewed.session_id != session.session_id:
             raise HTTPException(status_code=401, detail="Authentication required")
+        request.state.authenticated_session = renewed
         result = _settings(request).add_native_roots(selected)
     except NativePickerUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except DirectoryUnavailable as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await _apply(request)
+    await maybe_start_auto_indexing(getattr(request.app.state, "digup", None))
     return {"cancelled": False, "folders": result}
 
 
@@ -95,7 +121,7 @@ async def remove_folder_root(root_id: str, request: Request,
     try:
         result = _settings(request).remove_root(root_id, section="folders")
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
     await _apply(request)
     return result
 
@@ -120,7 +146,7 @@ async def remove_folder_exclusion(exclusion_id: str, request: Request,
     try:
         result = _settings(request).remove_exclusion(exclusion_id, section="folders")
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
     await _apply(request)
     return result
 
@@ -175,7 +201,7 @@ async def remove_code_root(root_id: str, request: Request,
     try:
         result = _settings(request).remove_root(root_id, section="code")
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
     await _apply(request)
     return result
 
@@ -200,7 +226,7 @@ async def remove_code_exclusion(exclusion_id: str, request: Request,
     try:
         result = _settings(request).remove_exclusion(exclusion_id, section="code")
     except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=str(exc.args[0]) if exc.args else "Not found") from exc
     await _apply(request)
     return result
 

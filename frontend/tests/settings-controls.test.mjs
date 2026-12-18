@@ -25,6 +25,9 @@ test("removing a root requires confirmation and does not start indexing", () => 
     },
     "@/components/ui/button": { Button: () => null },
     "@/lib/settings-api": { settingsApi: { removeRoot: (...args) => { calls.push(args); } } },
+    "@/lib/auth-api": { authApi: { session: async () => ({ role: "ADMIN" }) } },
+    "@/lib/faces-api": { facesApi: { status: async () => ({ enabled: true }) } },
+    "@/components/settings/people-panel": { PeoplePanel: () => null },
     "@/components/auth/session-actions": { SessionActions: () => null },
   });
   const tree = SettingsShell();

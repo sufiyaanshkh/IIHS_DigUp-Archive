@@ -1,8 +1,14 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { AuthHeading, AuthSubmit, DemoNotice, PasswordField } from "@/components/auth/auth-primitives";
+import {
+  AuthHeading,
+  AuthSubmit,
+  DemoNotice,
+  PasswordField,
+} from "@/components/auth/auth-primitives";
 import { authApi } from "@/lib/auth-api";
+import { passwordSchema } from "@/lib/auth-schemas";
 
 export function ChangePasswordForm() {
   const [busy, setBusy] = useState(false);
@@ -16,6 +22,11 @@ export function ChangePasswordForm() {
       setError("New passwords do not match.");
       return;
     }
+    const validation = passwordSchema.safeParse(password);
+    if (!validation.success) {
+      setError(validation.error.issues[0]?.message ?? "Invalid password.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -27,14 +38,35 @@ export function ChangePasswordForm() {
     }
   }
 
-  return <div className="auth-form-content">
-    <AuthHeading eyebrow="ACCOUNT SECURITY" title="Change your temporary password" description="Use at least 12 characters, 8 distinct characters, and three of lowercase, uppercase, number, and symbol." />
-    <form className="auth-form" onSubmit={submit}>
-      <PasswordField name="currentPassword" label="Temporary password" autoComplete="current-password" required />
-      <PasswordField name="newPassword" label="New password" autoComplete="new-password" minLength={12} maxLength={128} required />
-      <PasswordField name="confirmPassword" label="Confirm new password" autoComplete="new-password" minLength={12} maxLength={128} required />
-      {error ? <DemoNotice kind="error">{error}</DemoNotice> : null}
-      <AuthSubmit loading={busy}>Change password</AuthSubmit>
-    </form>
-  </div>;
+  return (
+    <div className="auth-form-content">
+      <AuthHeading
+        eyebrow="Account security"
+        title="Change your password"
+        description="Use 8–128 characters, including a letter, number and special character."
+      />
+      <form className="auth-form" onSubmit={submit}>
+        <PasswordField
+          name="currentPassword"
+          label="Temporary password"
+          autoComplete="current-password"
+          required
+        />
+        <PasswordField
+          name="newPassword"
+          label="New password"
+          autoComplete="new-password"
+          required
+        />
+        <PasswordField
+          name="confirmPassword"
+          label="Confirm new password"
+          autoComplete="new-password"
+          required
+        />
+        {error ? <DemoNotice kind="error">{error}</DemoNotice> : null}
+        <AuthSubmit loading={busy}>Change password</AuthSubmit>
+      </form>
+    </div>
+  );
 }
