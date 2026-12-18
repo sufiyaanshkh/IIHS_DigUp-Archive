@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -14,6 +15,16 @@ import { useSearchStore } from "@/store/search-store";
 import { SessionActions } from "@/components/auth/session-actions";
 import { PeopleSearchPicker } from "@/components/archive/people-search-picker";
 import { trailingNameToken, trailingPersonMention } from "@/lib/face-search";
+import type { ArchiveViewMode } from "@/components/archive/results-grid";
+
+const IndexingHairline = dynamic(
+  () => import("@/components/ui/archive-hairline").then((mod) => mod.IndexingHairline),
+);
+
+export type ActiveQueryChip = {
+  label: string;
+  onRemove: () => void;
+};
 
 type Props = {
   canManageArchive: boolean;
@@ -51,9 +62,13 @@ type Props = {
   excludedPeople: string[];
   onPeopleChange: (people: string[]) => void;
   onExcludedPeopleChange: (people: string[]) => void;
+  viewMode?: ArchiveViewMode;
+  onViewModeChange?: (mode: ArchiveViewMode) => void;
+  onOpenCommandPalette?: () => void;
+  activeChips?: ActiveQueryChip[];
 };
 
-export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy, facesEnabled, faceStatus, faceScanBusy, onStartFaceScan, onStopFaceScan, facePeople, selectedPeople, excludedPeople, onPeopleChange, onExcludedPeopleChange }: Props) {
+export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScopeChange, resultLimit, onResultLimitChange, previewOpen, onPreviewToggle, compactDetails, onCompactPreviewToggle, hasSelection, engine, engineLoading, engineBusy, engineError, prewarmState, onPrewarm, onReloadSearch, indexing, indexingLoading, indexingError, onStartIndexing, onStopIndexing, onBackfillChange, indexingBusy, facesEnabled, faceStatus, faceScanBusy, onStartFaceScan, onStopFaceScan, facePeople, selectedPeople, excludedPeople, onPeopleChange, onExcludedPeopleChange, viewMode = "grid", onViewModeChange, onOpenCommandPalette, activeChips }: Props) {
   const query = useSearchStore((state) => state.query);
   const mode = useSearchStore((state) => state.mode);
   const naturalPeople = useSearchStore((state) => state.naturalPeople);
@@ -259,6 +274,69 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
           onAdd={addPerson} onExclude={toggleExcludedPerson} onRemove={removePerson}
           onSelectIndex={setActivePeopleIndex} onClose={() => setPeoplePickerOpen(false)}
           onQueryChange={(nextQuery) => { setValue("query", nextQuery); setQuery(nextQuery); }} />
+        {onOpenCommandPalette ? (
+          <button
+            type="button"
+            aria-label="Open command palette"
+            title="Open command palette (⌘K)"
+            onClick={onOpenCommandPalette}
+            className="hidden h-10 shrink-0 items-center gap-1 rounded-md border border-rule-grey/55 bg-sand-light/75 px-2.5 font-mono text-[11px] font-medium text-ink/70 transition-colors hover:border-brick/45 hover:bg-warm-sand hover:text-ink focus-visible:outline-2 focus-visible:outline-brick md:inline-flex"
+          >
+            <kbd className="font-mono">⌘K</kbd>
+          </button>
+        ) : null}
+        {onViewModeChange ? (
+          <div
+            role="group"
+            aria-label="View mode"
+            className="inline-flex h-10 shrink-0 items-center rounded-md border border-rule-grey/55 bg-sand-light/70 p-0.5"
+          >
+            {([
+              { id: "grid", label: "Contact Sheet" },
+              { id: "masonry", label: "Masonry" },
+              { id: "ledger", label: "Ledger" },
+            ] as const).map(({ id, label }) => {
+              const active = viewMode === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-label={label}
+                  aria-pressed={active}
+                  title={label}
+                  onClick={() => onViewModeChange(id)}
+                  className={`grid size-8 place-items-center rounded transition-colors focus-visible:outline-2 focus-visible:outline-brick ${
+                    active
+                      ? "bg-white text-brick shadow-[0_1px_2px_rgba(34,34,34,0.08)]"
+                      : "text-ink/60 hover:text-ink"
+                  }`}
+                >
+                  {id === "grid" ? (
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.5">
+                      <rect x="2" y="2" width="5" height="5" rx="0.75" />
+                      <rect x="9" y="2" width="5" height="5" rx="0.75" />
+                      <rect x="2" y="9" width="5" height="5" rx="0.75" />
+                      <rect x="9" y="9" width="5" height="5" rx="0.75" />
+                    </svg>
+                  ) : id === "masonry" ? (
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.5">
+                      <rect x="2" y="2" width="5" height="7" rx="0.75" />
+                      <rect x="9" y="2" width="5" height="4" rx="0.75" />
+                      <rect x="2" y="11" width="5" height="3" rx="0.75" />
+                      <rect x="9" y="8" width="5" height="6" rx="0.75" />
+                    </svg>
+                  ) : (
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none" stroke="currentColor" strokeWidth="1.5">
+                      <line x1="2" y1="4" x2="14" y2="4" />
+                      <line x1="2" y1="8" x2="14" y2="8" />
+                      <line x1="2" y1="12" x2="14" y2="12" />
+                    </svg>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         {canManageArchive ? <select aria-label="Search scope" value={scope}
           onChange={(event) => onScopeChange(event.target.value as SearchScope)}
           className="h-10 rounded-md border border-rule-grey/55 bg-white px-2.5 text-sm text-ink/85 transition-colors hover:border-rule-grey focus-visible:outline-2 focus-visible:outline-brick">
@@ -307,6 +385,12 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
             {prewarmState ? <p role="status" className="mt-2 font-mono text-xs text-ink/65">Encoder: {prewarmState}</p> : null}
             {engineError ? <p role="alert" className="mt-2 text-xs text-brick">{engineError}</p> : null}
             <div className="mt-4 border-t border-rule-grey/35 pt-3.5">
+              {["starting", "scanning", "indexing", "waiting"].includes(indexing?.state ?? "") ? (
+                <div className="mb-3 flex items-center gap-3 rounded-md border border-rule-grey/35 bg-sand-light/65 px-3 py-2">
+                  <IndexingHairline surface="sand" className="shrink-0" />
+                  <p className="text-xs leading-5 text-ink/75">Scanning configured sources and updating the archive index.</p>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-semibold capitalize text-ink">{indexingLoading ? "Checking indexing…" : indexing?.state ?? "Index status unavailable"}</p>
@@ -374,6 +458,29 @@ export function ArchiveToolbar({ canManageArchive, canManageUsers, scope, onScop
         </Link> : null}
         <SessionActions />
       </div>
+      {activeChips?.length ? (
+        <div
+          aria-label="Active search filters"
+          className="flex flex-wrap items-center gap-1.5 border-t border-rule-grey/30 bg-sand-light/55 px-4 py-1.5 sm:px-6"
+        >
+          {activeChips.map((chip) => (
+            <span
+              key={chip.label}
+              className="inline-flex items-center gap-1 rounded border border-rule-grey/45 bg-white px-2 py-0.5 text-xs text-ink"
+            >
+              <span>{chip.label}</span>
+              <button
+                type="button"
+                aria-label={`Remove filter: ${chip.label}`}
+                onClick={chip.onRemove}
+                className="grid size-4 place-items-center rounded text-ink/55 transition-colors hover:bg-warm-sand hover:text-brick focus-visible:outline-2 focus-visible:outline-brick"
+              >
+                <X aria-hidden="true" className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      ) : null}
       {errors.query ? <p id="search-error" role="alert" className="px-4 pb-2.5 text-xs text-brick sm:px-6">{errors.query.message}</p> : null}
       <p className="sr-only" aria-live="polite">Search updates against the configured DigUp archive.</p>
     </div>

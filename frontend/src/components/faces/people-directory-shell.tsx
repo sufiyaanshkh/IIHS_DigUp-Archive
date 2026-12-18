@@ -4,11 +4,12 @@ import Image from "next/image";
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Image as ImageIcon, Search, Settings, Users, Video } from "lucide-react";
+import { Image as ImageIcon, Search, Settings, UserCheck, Users, Video } from "lucide-react";
 import type { AuthenticatedUser } from "@/lib/server-session";
 import { facesApi, type FaceDirectoryPerson } from "@/lib/faces-api";
 import { ArchiveSectionNav } from "@/components/archive/archive-section-nav";
 import { SessionActions } from "@/components/auth/session-actions";
+import { PortraitHairline } from "@/components/ui/archive-hairline";
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -107,6 +108,29 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
 
         <ArchiveSectionNav active="people" canPeople canReview={canReview} />
 
+        {canReview ? (
+          <nav
+            aria-label="People workspace views"
+            className="flex shrink-0 items-center gap-2 border-b border-rule-grey/40 bg-white px-4 py-2 sm:px-6"
+          >
+            <Link
+              href="/people"
+              aria-current="page"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-brick bg-brick px-3 text-xs font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+            >
+              <Users aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              <span>Directory</span>
+            </Link>
+            <Link
+              href="/people/review"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-rule-grey/55 bg-sand-light/70 px-3 text-xs font-medium text-ink/80 transition-colors hover:border-brick/45 hover:bg-warm-sand hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+            >
+              <UserCheck aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              <span>Review Queue</span>
+            </Link>
+          </nav>
+        ) : null}
+
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-rule-grey/40 bg-warm-sand/45 px-4 py-4 sm:px-6">
           <div className="min-w-0">
             <h1 className="font-serif text-xl font-medium tracking-tight text-ink">People</h1>
@@ -150,8 +174,9 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
               {directoryQuery.error instanceof Error ? directoryQuery.error.message : "Could not load people directory."}
             </p>
           ) : people.length === 0 ? (
-            <div className="rounded-lg border border-rule-grey/45 bg-sand-light/60 p-8 text-center">
-              <p className="text-sm font-medium text-ink">
+            <div className="flex flex-col items-center justify-center rounded-lg border border-rule-grey/45 bg-sand-light p-10 text-center">
+              <PortraitHairline surface="sand" className="mb-3" />
+              <p className="font-serif text-lg font-normal text-ink">
                 {filter.trim() ? "No enrolled people match that filter." : "No people enrolled yet."}
               </p>
               {canManageUsers && !filter.trim() ? (
@@ -165,12 +190,12 @@ export function PeopleDirectoryShell({ user }: { user: AuthenticatedUser }) {
               ) : null}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="iihs-panel-enter grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {people.map((person) => (
                 <Link
                   key={person.id}
                   href={`/people/${encodeURIComponent(person.id)}`}
-                  className="group flex items-center gap-4 rounded-lg border border-rule-grey/45 bg-white p-4 transition-colors hover:border-brick/50 hover:bg-sand-light/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
+                  className="iihs-card group flex items-center gap-4 rounded-lg border border-rule-grey/45 bg-white p-4 hover:bg-sand-light/55 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick"
                 >
                   <PersonAvatar person={person} />
                   <div className="min-w-0 flex-1">

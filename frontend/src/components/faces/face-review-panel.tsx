@@ -3,14 +3,34 @@
 import Image from "next/image";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { facesApi, type FaceReviewItem } from "@/lib/faces-api";
 
 type ReviewDraft = { personId: string; reason: string };
 
+type ReviewItemWithScore = FaceReviewItem & {
+  confidence?: number | null;
+  similarity?: number | null;
+  score?: number | null;
+};
+
 function defaultDraft(item: FaceReviewItem): ReviewDraft {
   return { personId: item.person_id, reason: "" };
+}
+
+function extractConfidencePercent(item: FaceReviewItem): number | null {
+  const scored = item as ReviewItemWithScore;
+  const raw = scored.confidence ?? scored.similarity ?? scored.score;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  const scaled = raw <= 1 ? raw * 100 : raw;
+  return Math.max(0, Math.min(100, Math.round(scaled)));
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
 export function FaceReviewPanel() {
@@ -24,6 +44,10 @@ export function FaceReviewPanel() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [reviewedCount, setReviewedCount] = useState(0);
+
+  const safeActiveIndex = items.length > 0 ? Math.min(activeIndex, items.length - 1) : 0;
 
   useEffect(() => {
     let active = true;
@@ -62,41 +86,76 @@ export function FaceReviewPanel() {
     };
   }, [offset, reloadKey]);
 
-  async function decide(item: FaceReviewItem, action: "confirm" | "reject" | "someone_else") {
-    const draft = drafts[item.detection_id] ?? defaultDraft(item);
-    if (!draft.reason.trim()) {
-      setError("Enter a reason before recording this review decision.");
-      return;
+  const decide = useCallback(
+    async (
+      item: FaceReviewItem,
+      action: "confirm" | "reject" | "someone_else",
+      fallbackReason?: string,
+    ) => {
+      const draft = drafts[item.detection_id] ?? defaultDraft(item);
+      const reason = draft.reason.trim() || fallbackReason || "";
+      if (!reason) {
+        setError("Enter a reason before recording this review decision.");
+        return;
+      }
+      if (action === "someone_else" && (!draft.personId || draft.personId === item.person_id)) {
+        setError("Choose a different enrolled person.");
+        return;
+      }
+      setBusyId(item.detection_id);
+      setError(null);
+      setNotice(null);
+      try {
+        const decision = await facesApi.reviewDetection(item.detection_id, {
+          action,
+          ...(action === "someone_else" ? { person_id: draft.personId } : {}),
+          reason,
+        });
+        setReviewedCount((count) => count + 1);
+        setNotice(
+          action === "confirm"
+            ? decision.reference_added
+              ? "Confirmed. A visually diverse reference was added."
+              : `Confirmed. No reference was added (${decision.reference_reason.replace(/_/g, " ")}).`
+            : decision.hard_negative_stored
+              ? "Decision saved and encrypted hard-negative stored."
+              : "Decision saved.",
+        );
+        setReloadKey((value) => value + 1);
+      } catch (reasonErr) {
+        setError(reasonErr instanceof Error ? reasonErr.message : "The review decision could not be saved.");
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [drafts],
+  );
+
+  useEffect(() => {
+    if (loading || items.length === 0) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+      if (busyId !== null) return;
+      const activeItem = items[safeActiveIndex];
+      if (!activeItem) return;
+      const key = event.key.toLowerCase();
+      if (key === "y") {
+        event.preventDefault();
+        void decide(activeItem, "confirm", "Confirmed via keyboard triage");
+      } else if (key === "n") {
+        event.preventDefault();
+        void decide(activeItem, "reject", "Rejected via keyboard triage");
+      } else if (key === "s") {
+        event.preventDefault();
+        if (items.length > 1) {
+          setActiveIndex((current) => (Math.min(current, items.length - 1) + 1) % items.length);
+        }
+      }
     }
-    if (action === "someone_else" && (!draft.personId || draft.personId === item.person_id)) {
-      setError("Choose a different enrolled person.");
-      return;
-    }
-    setBusyId(item.detection_id);
-    setError(null);
-    setNotice(null);
-    try {
-      const decision = await facesApi.reviewDetection(item.detection_id, {
-        action,
-        ...(action === "someone_else" ? { person_id: draft.personId } : {}),
-        reason: draft.reason.trim(),
-      });
-      setNotice(
-        action === "confirm"
-          ? decision.reference_added
-            ? "Confirmed. A visually diverse reference was added."
-            : `Confirmed. No reference was added (${decision.reference_reason.replace(/_/g, " ")}).`
-          : decision.hard_negative_stored
-            ? "Decision saved and encrypted hard-negative stored."
-            : "Decision saved.",
-      );
-      setReloadKey((value) => value + 1);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The review decision could not be saved.");
-    } finally {
-      setBusyId(null);
-    }
-  }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [busyId, decide, items, loading, safeActiveIndex]);
 
   return (
     <main className="min-h-screen bg-sand-light p-2 sm:p-4">
@@ -117,9 +176,39 @@ export function FaceReviewPanel() {
             </p>
           </div>
           {!loading ? (
-            <span className="rounded-md border border-rule-grey/45 bg-white px-3 py-1.5 font-mono text-xs font-medium text-ink/75 tabular-nums">
-              {total.toLocaleString("en-US")} pending
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                aria-label="Keyboard triage shortcuts"
+                className="inline-flex items-center gap-2 rounded-md border border-rule-grey/45 bg-sand-light/85 px-2.5 py-1.5 text-xs text-ink/75"
+              >
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="rounded border border-rule-grey/55 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-brick">
+                    Y
+                  </kbd>
+                  <span>Confirm</span>
+                </span>
+                <span aria-hidden="true" className="text-rule-grey">·</span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="rounded border border-rule-grey/55 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-brick">
+                    N
+                  </kbd>
+                  <span>Reject</span>
+                </span>
+                <span aria-hidden="true" className="text-rule-grey">·</span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="rounded border border-rule-grey/55 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-ink/75">
+                    S
+                  </kbd>
+                  <span>Skip</span>
+                </span>
+              </div>
+              <span className="rounded-md border border-rule-grey/45 bg-warm-sand px-3 py-1.5 font-mono text-xs font-medium text-brick tabular-nums">
+                {reviewedCount.toLocaleString("en-US")} reviewed
+              </span>
+              <span className="rounded-md border border-rule-grey/45 bg-white px-3 py-1.5 font-mono text-xs font-medium text-ink/75 tabular-nums">
+                {total.toLocaleString("en-US")} pending
+              </span>
+            </div>
           ) : null}
         </header>
 
@@ -146,14 +235,21 @@ export function FaceReviewPanel() {
           ) : null}
 
           <div className="grid gap-5 lg:grid-cols-2">
-            {items.map((item) => {
+            {items.map((item, index) => {
               const draft = drafts[item.detection_id] ?? defaultDraft(item);
               const isBusy = busyId === item.detection_id;
+              const isActive = index === safeActiveIndex;
               const frame = item.frame_ms == null ? null : item.frame_ms / 1000;
+              const confidencePct = extractConfidencePercent(item);
               return (
                 <article
                   key={item.detection_id}
-                  className="overflow-hidden rounded-lg border border-rule-grey/45 bg-white"
+                  onClick={() => setActiveIndex(index)}
+                  className={`overflow-hidden rounded-lg border bg-white transition-colors ${
+                    isActive
+                      ? "border-brick/75 ring-1 ring-brick/20"
+                      : "border-rule-grey/45 hover:border-rule-grey/75"
+                  }`}
                 >
                   <div className="relative aspect-[4/3] bg-sand-light">
                     <Image
@@ -175,10 +271,15 @@ export function FaceReviewPanel() {
                         width={item.bbox[2]}
                         height={item.bbox[3]}
                         fill="none"
-                        stroke="#a33b2d"
+                        stroke="#8c2914"
                         strokeWidth="0.004"
                       />
                     </svg>
+                    {isActive ? (
+                      <span className="absolute left-2.5 top-2.5 rounded border border-brick/40 bg-warm-sand px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-brick">
+                        Active
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="space-y-4 border-t border-rule-grey/35 p-4">
@@ -193,6 +294,21 @@ export function FaceReviewPanel() {
                       <span className="truncate font-mono text-xs text-ink/50" title={item.name}>
                         {item.name}
                       </span>
+                    </div>
+
+                    <div className="space-y-1.5" aria-label="Match confidence">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-ink/65">Match confidence</span>
+                        <span className="font-mono font-medium tabular-nums text-brick">
+                          {confidencePct != null ? `${confidencePct}%` : "Review band"}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-warm-sand">
+                        <div
+                          className="h-full rounded-full bg-brick transition-[width] duration-200 motion-reduce:transition-none"
+                          style={{ width: `${confidencePct ?? 62}%` }}
+                        />
+                      </div>
                     </div>
 
                     <label className="block text-xs font-medium text-ink/70">

@@ -1,4 +1,10 @@
-import type { ArchiveListing, EnginePrewarm, EngineReload, EngineStatus, FaceOverlayItem, ImageMetadata, IndexingStatus, MediaMetadata, PersonSearchFilters, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
+import type { ArchiveListing, DigUpKind, EnginePrewarm, EngineReload, EngineStatus, FaceOverlayItem, ImageMetadata, IndexingStatus, MediaMetadata, PersonSearchFilters, SearchKind, SearchMode, SearchResponse, SearchScope } from "@/lib/archive-types";
+
+export type SimilarSearchResponse = SearchResponse & {
+  source_handle: string;
+  source_name: string;
+  derived_terms: string[];
+};
 import { authApi } from "@/lib/auth-api";
 
 async function request<T>(path: string, init?: RequestInit, csrf = false): Promise<T> {
@@ -31,6 +37,10 @@ export class ArchiveApiError extends Error {
   }
 }
 
+export function mediaStoryboardUrl(handle: string): string {
+  return `/api/media/${encodeURIComponent(handle)}/storyboard`;
+}
+
 export const archiveApi = {
   browseArchive: (params: URLSearchParams, signal?: AbortSignal) => request<ArchiveListing>(`/api/archive?${params.toString()}`, { signal }),
   health: () => request<{ status: string; digup_cli_available: boolean; models_available: boolean; search_service_running: boolean; index_job_state: string }>("/api/health"),
@@ -46,14 +56,38 @@ export const archiveApi = {
     prefixLast = false,
     signal?: AbortSignal,
     personFilters?: PersonSearchFilters,
+    projectSlug?: string | null,
   ) => {
-    const body = { query, mode, scope, kinds, limit, prefix_last: prefixLast };
+    const trimmedProject = projectSlug?.trim() || null;
+    const baseBody = { query, mode, scope, kinds, limit, prefix_last: prefixLast };
+    const payload = {
+      ...baseBody,
+      ...(personFilters ?? {}),
+      ...(trimmedProject ? { project_slug: trimmedProject } : {}),
+    };
     return request<SearchResponse>("/api/search", {
       method: "POST",
       signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(personFilters ? { ...body, ...personFilters } : body),
+      body: JSON.stringify(payload),
     });
+  },
+  findSimilar: (
+    handle: string,
+    limit?: number,
+    kinds?: DigUpKind[] | null,
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    if (limit != null) params.set("limit", String(limit));
+    if (kinds?.length) {
+      for (const kind of kinds) params.append("kinds", kind);
+    }
+    const qs = params.toString();
+    return request<SimilarSearchResponse>(
+      `/api/media/${encodeURIComponent(handle)}/similar${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
   },
   indexingStatus: () => request<IndexingStatus>("/api/indexing/status"),
   startIndexing: () => request<IndexingStatus>("/api/indexing/sync", { method: "POST" }, true),
@@ -74,6 +108,7 @@ export const archiveApi = {
     true,
   ),
   mediaStreamUrl: (handle: string) => `/api/media/${encodeURIComponent(handle)}/stream`,
+  mediaStoryboardUrl,
   openLocal: (handle: string) => request<{ opened: boolean }>(
     `/api/media/${encodeURIComponent(handle)}/open-local`,
     { method: "POST" },

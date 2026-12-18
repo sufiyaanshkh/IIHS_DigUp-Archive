@@ -509,6 +509,23 @@ test("selecting a file-kind filter runs a filtered engine query", async () => {
       },
     },
     "@/components/archive/archive-toolbar": {},
+    "@/components/archive/archive-filter-bar": { ArchiveFilterBar: () => null },
+    "@/components/archive/use-archive-selection": {
+      useArchiveSelection: () => ({
+        selectedIds: new Set(),
+        selectedItems: [],
+        toggleSelect: () => {},
+        removeSelected: () => {},
+        clearSelection: () => {},
+        lightboxIndex: null,
+        lightboxResult: null,
+        setLightboxIndex: () => {},
+        openLightboxForResult: () => {},
+        closeLightbox: () => {},
+        compareOpen: false,
+        setCompareOpen: () => {},
+      }),
+    },
     "@/components/archive/archive-section-nav": { ArchiveSectionNav: () => null },
     "@/components/archive/preview-pane": {},
     "@/components/archive/results-grid": {},
@@ -541,7 +558,7 @@ test("selecting a file-kind filter runs a filtered engine query", async () => {
 
 function renderSearch({ query = "", settled = "", mode = "hybrid", filter = "all", showWeaker = false, limit = 50,
                         responses = new Map(), search = () => {}, setQuery = () => {} } = {}) {
-  const expanded = showWeaker ? JSON.stringify([query.trim(), mode, "archive", filter, limit, [], [], "all"]) : null;
+  const expanded = showWeaker ? JSON.stringify([query.trim(), mode, "archive", filter, limit, [], [], "all", ""]) : null;
   const states = [filter, "archive", null, true, false, expanded, settled, limit, true];
   const queries = [];
   const effects = [];
@@ -562,6 +579,23 @@ function renderSearch({ query = "", settled = "", mode = "hybrid", filter = "all
       },
     },
     "@/components/archive/archive-toolbar": { ArchiveToolbar: function ArchiveToolbar() {} },
+    "@/components/archive/archive-filter-bar": { ArchiveFilterBar: function ArchiveFilterBar() {} },
+    "@/components/archive/use-archive-selection": {
+      useArchiveSelection: () => ({
+        selectedIds: new Set(),
+        selectedItems: [],
+        toggleSelect: () => {},
+        removeSelected: () => {},
+        clearSelection: () => {},
+        lightboxIndex: null,
+        lightboxResult: null,
+        setLightboxIndex: () => {},
+        openLightboxForResult: () => {},
+        closeLightbox: () => {},
+        compareOpen: false,
+        setCompareOpen: () => {},
+      }),
+    },
     "@/components/archive/archive-section-nav": { ArchiveSectionNav: function ArchiveSectionNav() {} },
     "@/components/archive/preview-pane": { PreviewPane: function PreviewPane() {} },
     "@/components/archive/results-grid": { ResultsGrid: function ResultsGrid() {} },
@@ -612,7 +646,7 @@ test("filter counts use the unfiltered strong prefix and preserve filtered resul
   const filtered = renderSearch({ query: "cat", settled: "cat", filter: "document", responses }).tree;
   const counts = { all: 5, screenshot: 1, image: 1, document: 2, video: 1, audio: 0 };
   for (const tree of [all, filtered]) {
-    assert.deepEqual(findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts, counts);
+    assert.deepEqual(findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts, counts);
   }
   assert.deepEqual(findElement(all, (item) => item.type?.name === "ResultsGrid").props.results.map((item) => item.id),
     ["screen", "image", "pdf", "doc", "video"]);
@@ -633,7 +667,7 @@ test("filter counts respect empty, weak-only and full strong boundaries", () => 
   ]) {
     const responses = new Map([[key, { data: { hits: responseHits, strong, meaning: true } }]]);
     const { tree } = renderSearch({ query: "cat", settled: "cat", responses });
-    const counts = findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts;
+    const counts = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts;
     assert.deepEqual([counts.image, counts.audio], expected);
     assert.equal(counts.all, strong);
   }
@@ -647,7 +681,7 @@ test("unavailable unfiltered responses do not display stale filter counts", () =
                                       data: { hits: [hit], strong: 1 } }]) {
     const responses = new Map(response ? [[key, response]] : []);
     const { tree } = renderSearch({ query: "cat", settled: "cat", filter: "image", responses });
-    const counts = findElement(tree, (item) => item.type?.name === "ResultFilters").props.counts;
+    const counts = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props.counts;
     assert.equal(counts.image, 0);
     if (response) {
       assert.equal(findElement(tree, (item) => item.type?.name === "StatusBar").props.searchError,
@@ -672,10 +706,13 @@ test("filter counts and tooltip use the selected result limit", () => {
     const { tree, queries } = renderSearch({
       query: "cat", settled: "cat", limit, responses, search: (...args) => { searchArgs = args; },
     });
-    const props = findElement(tree, (item) => item.type?.name === "ResultFilters").props;
+    const props = findElement(tree, (item) => item.type?.name === "ArchiveFilterBar").props;
     assert.equal(props.counts.image, limit);
     assert.equal(props.limit, limit);
-    assert.match(ResultFilters(props).props.title, new RegExp(`strong.*${limit}.*unfiltered`, "i"));
+    assert.match(
+      ResultFilters({ active: props.activeKind, counts: props.counts, limit: props.limit, onChange: props.onKindChange }).props.title,
+      new RegExp(`strong.*${limit}.*unfiltered`, "i"),
+    );
     const query = queries.find((entry) => JSON.stringify(entry.queryKey) === key);
     query.queryFn({ signal: undefined });
     assert.deepEqual(searchArgs, ["cat", "hybrid", "archive", null, limit, false, undefined]);

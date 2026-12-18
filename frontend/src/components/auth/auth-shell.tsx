@@ -1,4 +1,5 @@
 import Image from "next/image";
+import SplitText from "@/components/react-bits/SplitText";
 
 export function AuthShell({ children }: { children: React.ReactNode }) {
   return (
@@ -11,7 +12,15 @@ export function AuthShell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="auth-brand-copy">
             <p className="auth-kicker">IIHS Research Collections</p>
-            <h1>Find the material behind the work.</h1>
+            <SplitText
+              tag="h1"
+              text="Find the material behind the work."
+              textAlign="left"
+              effect="rise"
+              trigger="load"
+              duration={0.55}
+              delay={28}
+            />
             <p>
               One place for the images, documents, recordings and moving footage that support IIHS
               research.

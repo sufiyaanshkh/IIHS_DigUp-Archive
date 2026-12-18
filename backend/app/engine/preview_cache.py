@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import stat
+import statx
 import threading
 import uuid
 from pathlib import Path

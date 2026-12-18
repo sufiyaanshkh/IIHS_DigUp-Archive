@@ -1,9 +1,17 @@
 "use client";
 
+import Image from "next/image";
 import { ChevronDown, Search, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type Facet = { id: string; name: string; count: number };
+
+function personInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 type Props = {
   facets: Facet[];
@@ -30,6 +38,7 @@ export function PeopleFilters({
 }: Props) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
   const containerRef = useRef<HTMLElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -283,7 +292,31 @@ export function PeopleFilters({
                               : "text-ink/85 hover:bg-sand-light/70"
                         }`}
                       >
-                        <span className="truncate">{facet.name}</span>
+                        <span className="flex min-w-0 items-center gap-2">
+                          {failedAvatars[facet.id] ? (
+                            <span
+                              aria-hidden="true"
+                              className="grid size-5 shrink-0 place-items-center rounded-full border border-rule-grey/35 bg-warm-sand font-mono text-[10px] font-semibold leading-none text-brick"
+                            >
+                              {personInitials(facet.name)}
+                            </span>
+                          ) : (
+                            <Image
+                              src={`/api/faces/people/${encodeURIComponent(facet.id)}/avatar`}
+                              alt=""
+                              width={20}
+                              height={20}
+                              unoptimized
+                              onError={() =>
+                                setFailedAvatars((current) =>
+                                  current[facet.id] ? current : { ...current, [facet.id]: true },
+                                )
+                              }
+                              className="size-5 shrink-0 rounded-full border border-rule-grey/35 bg-warm-sand object-cover"
+                            />
+                          )}
+                          <span className="truncate">{facet.name}</span>
+                        </span>
                         <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink/50">
                           {facet.count}
                         </span>

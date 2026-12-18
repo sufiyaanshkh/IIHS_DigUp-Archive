@@ -1,6 +1,41 @@
 "use client";
 
+import Image from "next/image";
+import { useState } from "react";
+
 type SearchPerson = { id: string; display_name: string };
+
+function personInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function SuggestionAvatar({ personId, name }: { personId: string; name: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <span
+        aria-hidden="true"
+        className="grid size-5 shrink-0 place-items-center rounded-full border border-rule-grey/35 bg-warm-sand font-mono text-[10px] font-semibold leading-none text-brick"
+      >
+        {personInitials(name)}
+      </span>
+    );
+  }
+  return (
+    <Image
+      src={`/api/faces/people/${encodeURIComponent(personId)}/avatar`}
+      alt=""
+      width={20}
+      height={20}
+      unoptimized
+      onError={() => setFailed(true)}
+      className="size-5 shrink-0 rounded-full border border-rule-grey/35 bg-warm-sand object-cover"
+    />
+  );
+}
 
 type Props = {
   enabled: boolean;
@@ -64,9 +99,12 @@ export function PeopleSearchPicker({
         {options.length ? options.map((person, index) => (
           <button key={person.id} type="button" role="option" aria-selected={index === activeIndex}
             onMouseEnter={() => onSelectIndex(index)} onClick={() => onAdd(person.id)}
-            className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-sm transition-colors ${index === activeIndex ? "bg-warm-sand font-medium text-ink" : "text-ink/80 hover:bg-sand-light"}`}>
-            <span className="truncate">{person.display_name}</span>
-            <span className="text-[11px] font-medium text-brick/80">+ Filter</span>
+            className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-2 text-left text-sm transition-colors ${index === activeIndex ? "bg-warm-sand font-medium text-ink" : "text-ink/80 hover:bg-sand-light"}`}>
+            <span className="flex min-w-0 items-center gap-2">
+              <SuggestionAvatar personId={person.id} name={person.display_name} />
+              <span className="truncate">{person.display_name}</span>
+            </span>
+            <span className="shrink-0 text-[11px] font-medium text-brick/80">+ Filter</span>
           </button>
         )) : <p className="px-2.5 py-2 text-sm text-ink/60">No eligible people found.</p>}
         <button type="button" onClick={onClose} className="mt-1 block w-full border-t border-rule-grey/35 px-2.5 pt-1.5 pb-1 text-left text-xs text-ink/60 transition-colors hover:text-ink">Close people picker</button>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import ipaddress
 import json
 import mimetypes
@@ -41,6 +42,7 @@ from app.services.image_metadata import (
     MetadataToolUnavailable,
     image_metadata,
 )
+from app.catalog.db import catalog_db_path
 from app.engine.supervisor import (
     DigUpConflict,
     DigUpTimeout,
@@ -50,8 +52,15 @@ from app.engine.supervisor import (
     MediaUnsupported,
 )
 from app.schemas.archive import (
-    ArchiveListing, ArchiveSource, ArchiveFolder, ArchiveItem, BackfillRequest, CurrentChecksum, EnginePrewarmResponse, EngineReloadResponse, IndexingStatus,
-    PhotographyMetadata, SearchRequest, SearchResponse,
+    ArchiveListing, ArchiveSource, ArchiveFolder, ArchiveItem, BackfillRequest, CurrentChecksum, DigUpKind, EnginePrewarmResponse, EngineReloadResponse, IndexingStatus,
+    PhotographyMetadata, SearchRequest, SearchResponse, SimilarSearchResponse,
+)
+from app.services.semantic_search import (
+    ProjectScope,
+    build_project_query,
+    extract_file_semantic_terms,
+    filter_hits_for_project,
+    resolve_project_scope,
 )
 
 router = APIRouter(prefix="/api")
@@ -123,6 +132,116 @@ async def engine_reload(
         raise HTTPException(status_code=503, detail="DigUp could not reload search") from exc
 
 
+def _resolve_catalog_db_path(request: Request) -> Path:
+    app_catalog_db = getattr(request.app.state, "catalog_db_path", None)
+    if app_catalog_db:
+        return catalog_db_path(app_catalog_db)
+    env_path = os.getenv("IIHS_CATALOG_DB", "").strip()
+    if env_path:
+        return catalog_db_path(env_path)
+    auth_db_path = getattr(request.app.state, "db_path", None)
+    if auth_db_path:
+        return Path(auth_db_path).with_name("catalog.sqlite")
+    return catalog_db_path()
+
+
+def _apply_project_filter_to_response(response: dict, scope: ProjectScope, limit: int) -> dict:
+    hits = response.get("hits", [])
+    filtered = filter_hits_for_project(hits, scope.project_name, scope.folder_names)[:limit]
+    strong_orig = response.get("strong", 0)
+    strong_ids = {hit.get("id") for hit in hits[:strong_orig] if isinstance(hit, dict)}
+    response["hits"] = filtered
+    response["total"] = len(filtered)
+    response["strong"] = sum(1 for hit in filtered if isinstance(hit, dict) and hit.get("id") in strong_ids)
+    return response
+
+
+async def _project_search(
+    body: SearchRequest,
+    project_scope: ProjectScope,
+    request: Request,
+    session: AuthenticatedSession,
+) -> dict:
+    adapter = _adapter(request)
+    effective_query = (
+        body.query.strip()
+        if body.query.strip()
+        else build_project_query(project_scope.project_name, project_scope.folder_names)
+    )
+    candidate_limit = min(100, max(body.limit * 4, 60))
+    try:
+        raw = await adapter.search_candidates(
+            effective_query,
+            body.kinds,
+            "hybrid",
+            candidate_limit,
+            session_id=session.session_id,
+            code=False,
+            prefix_last=body.prefix_last,
+        )
+    except DigUpTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except DigUpUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="DigUp could not process this search") from exc
+
+    raw_hits = raw.get("hits", [])
+    modified_from_ns, modified_before_ns = _modified_bounds(body)
+    modified_from_s = modified_from_ns / 1_000_000_000 if modified_from_ns is not None else None
+    modified_before_s = modified_before_ns / 1_000_000_000 if modified_before_ns is not None else None
+
+    indexed_candidates: list[dict] = []
+    orig_index_by_id: dict[int, int] = {}
+    for orig_idx, raw_hit in enumerate(raw_hits):
+        if modified_from_s is not None or modified_before_s is not None:
+            mod_val = raw_hit.get("modified")
+            if not isinstance(mod_val, (int, float)) or isinstance(mod_val, bool):
+                continue
+            if modified_from_s is not None and mod_val < modified_from_s:
+                continue
+            if modified_before_s is not None and mod_val >= modified_before_s:
+                continue
+        orig_index_by_id[id(raw_hit)] = orig_idx
+        indexed_candidates.append(raw_hit)
+
+    matched_raw = filter_hits_for_project(
+        indexed_candidates,
+        project_scope.project_name,
+        project_scope.folder_names,
+        roots=adapter.settings.roots,
+    )
+    registered = await asyncio.to_thread(
+        adapter.register_hits,
+        matched_raw,
+        session.session_id,
+        session_secret=session.session_secret or session.session_id,
+        code=False,
+    )
+    hits = []
+    strong = 0
+    raw_strong = raw.get("strong", 0)
+    for raw_hit, safe in zip(matched_raw, registered):
+        if safe is None:
+            continue
+        hits.append(safe)
+        if orig_index_by_id.get(id(raw_hit), raw_strong) < raw_strong:
+            strong += 1
+        if len(hits) >= body.limit:
+            break
+
+    return {
+        "query": body.query or project_scope.project_name,
+        "mode": "hybrid",
+        "meaning": raw.get("meaning", False),
+        "strong": strong,
+        "timings_ms": raw.get("ms", {}),
+        "warning": raw.get("warning"),
+        "total": len(hits),
+        "hits": hits,
+    }
+
+
 @router.post(
     "/search",
     response_model=SearchResponse,
@@ -134,6 +253,17 @@ async def search(body: SearchRequest, request: Request,
         raise HTTPException(status_code=403, detail="You are not allowed to search code")
     if body.scope == "code" and body.kinds:
         raise HTTPException(status_code=422, detail="File kind filters are not supported for code search")
+    project_scope: ProjectScope | None = None
+    if body.project_slug:
+        if body.scope != "archive":
+            raise HTTPException(status_code=422, detail="Project filters are only available for archive search")
+        project_scope = await asyncio.to_thread(
+            resolve_project_scope,
+            _resolve_catalog_db_path(request),
+            body.project_slug,
+        )
+        if project_scope is None:
+            raise HTTPException(status_code=404, detail="Project not found in archive catalog")
     if body.natural_people:
         if body.scope != "archive":
             raise HTTPException(status_code=422, detail="Hybrid + People search is only available for archive search")
@@ -155,9 +285,18 @@ async def search(body: SearchRequest, request: Request,
                         resolved_body = body.model_copy(
                             update={"mode": "hybrid", "query": parsed.scene_query, "people": merged_people, "natural_people": False}
                         )
-                        return await _person_search(resolved_body, request, session)
+                        result = await _person_search(resolved_body, request, session)
+                        if project_scope is not None:
+                            return _apply_project_filter_to_response(result, project_scope, body.limit)
+                        return result
             except sqlite3.Error:
                 fallback_body = body.model_copy(update={"mode": "hybrid", "natural_people": False})
+                if project_scope is not None:
+                    result = await _project_search(fallback_body, project_scope, request, session)
+                    prev = result.get("warning")
+                    notice = "People filtering is unavailable; showing text-only results."
+                    result["warning"] = f"{prev}; {notice}" if prev else notice
+                    return result
                 return await _text_search_without_people(
                     fallback_body,
                     _adapter(request),
@@ -170,7 +309,13 @@ async def search(body: SearchRequest, request: Request,
             raise HTTPException(status_code=422, detail="Person filters are only available for archive search")
         if session.role not in ("SUPER_ADMIN", "ADMIN", "REVIEWER"):
             raise HTTPException(status_code=403, detail="You are not allowed to search by person")
+        if project_scope is not None:
+            widened = body.model_copy(update={"limit": min(100, max(body.limit * 4, 60))})
+            result = await _person_search(widened, request, session)
+            return _apply_project_filter_to_response(result, project_scope, body.limit)
         return await _person_search(body, request, session)
+    if project_scope is not None:
+        return await _project_search(body, project_scope, request, session)
     try:
         return await _adapter(request).search(body.query.strip(), body.kinds, body.mode, body.limit,
                                               session_id=session.session_id,
@@ -839,6 +984,127 @@ def media_metadata(handle: str, request: Request, response: Response,
     }
 
 
+@router.get(
+    "/media/{handle}/similar",
+    response_model=SimilarSearchResponse,
+    response_model_exclude_unset=True,
+)
+async def media_similar(
+    handle: str,
+    request: Request,
+    response: Response,
+    limit: int = Query(default=12, ge=1, le=100),
+    kinds: list[DigUpKind] | None = Query(default=None),
+    session: AuthenticatedSession = Depends(current_session),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    auth_db = getattr(request.state, "auth_db", None)
+    if auth_db is not None and not check_rate_limit(
+        auth_db,
+        "media_similar_search",
+        session.user_id,
+        limit=60,
+        window_seconds=60,
+    ):
+        raise HTTPException(status_code=429, detail="Too many similar-item searches; try again later")
+
+    try:
+        reference = _authorized_media(request, handle, session)
+    except MediaNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MediaForbidden as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+
+    adapter = _adapter(request)
+    query_text, derived_terms = await asyncio.to_thread(
+        extract_file_semantic_terms,
+        adapter.settings.index_dir,
+        reference,
+    )
+    if not query_text:
+        return {
+            "query": "",
+            "mode": "hybrid",
+            "meaning": False,
+            "strong": 0,
+            "timings_ms": {},
+            "warning": None,
+            "total": 0,
+            "hits": [],
+            "source_handle": handle,
+            "source_name": reference.path.name,
+            "derived_terms": derived_terms,
+        }
+
+    candidate_limit = min(100, limit + 5)
+    try:
+        raw = await adapter.search_candidates(
+            query_text,
+            None if reference.code else kinds,
+            "hybrid",
+            candidate_limit,
+            session_id=session.session_id,
+            code=reference.code,
+        )
+    except DigUpTimeout as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except DigUpUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="DigUp could not process this search") from exc
+
+    try:
+        source_resolved = reference.path.resolve(strict=False)
+    except OSError:
+        source_resolved = reference.path
+
+    raw_hits = raw.get("hits", [])
+    filtered_entries: list[tuple[int, dict]] = []
+    for orig_idx, raw_hit in enumerate(raw_hits):
+        raw_path = raw_hit.get("path")
+        if isinstance(raw_path, str):
+            try:
+                if Path(raw_path).resolve(strict=False) == source_resolved:
+                    continue
+            except OSError:
+                if raw_path == str(reference.path):
+                    continue
+        filtered_entries.append((orig_idx, raw_hit))
+
+    registered = await asyncio.to_thread(
+        adapter.register_hits,
+        [entry[1] for entry in filtered_entries],
+        session.session_id,
+        session_secret=session.session_secret or session.session_id,
+        code=reference.code,
+    )
+    hits = []
+    strong = 0
+    raw_strong = raw.get("strong", 0)
+    for (orig_idx, _raw_hit), safe in zip(filtered_entries, registered):
+        if safe is None or safe.get("id") == handle:
+            continue
+        hits.append(safe)
+        if orig_idx < raw_strong:
+            strong += 1
+        if len(hits) >= limit:
+            break
+
+    return {
+        "query": query_text,
+        "mode": "hybrid",
+        "meaning": raw.get("meaning", False),
+        "strong": strong,
+        "timings_ms": raw.get("ms", {}),
+        "warning": raw.get("warning"),
+        "total": len(hits),
+        "hits": hits,
+        "source_handle": handle,
+        "source_name": reference.path.name,
+        "derived_terms": derived_terms,
+    }
+
+
 @router.get("/media/{handle}/faces")
 def media_faces(
     handle: str,
@@ -1178,6 +1444,208 @@ async def video_frame(
     except OSError as exc:
         raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
     return _preview_response(stored, etag=etag)
+
+
+_STORYBOARD_FRAME_WIDTH = 160
+_STORYBOARD_FRAME_HEIGHT = 90
+_STORYBOARD_MAX_FRAMES = 6
+
+
+def _storyboard_cache_key(source_path: Path, *, size: int, mtime_ns: int) -> str:
+    payload = f"{source_path.resolve()}|{size}|{mtime_ns}|storyboard:{_STORYBOARD_MAX_FRAMES}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _lookup_storyboard_cache(source_path: Path) -> tuple[PreviewCache, str, tuple[bytes, int] | None]:
+    stat_info = source_path.stat()
+    cache = _preview_cache()
+    key = _storyboard_cache_key(source_path, size=stat_info.st_size, mtime_ns=stat_info.st_mtime_ns)
+    cached = cache.get(key)
+    if cached is not None:
+        from PIL import Image, UnidentifiedImageError
+
+        try:
+            data = cached.read_bytes()
+            with Image.open(io.BytesIO(data)) as img:
+                frame_count = max(1, img.width // _STORYBOARD_FRAME_WIDTH)
+            return cache, key, (data, frame_count)
+        except (OSError, UnidentifiedImageError):
+            pass
+    return cache, key, None
+
+
+def _render_video_storyboard(path: Path) -> tuple[bytes, int]:
+    from PIL import Image, UnidentifiedImageError
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(
+            status_code=503,
+            detail="Video storyboard tool is not available on the server",
+        )
+
+    primary_vf = (
+        f"thumbnail=24,"
+        f"scale={_STORYBOARD_FRAME_WIDTH}:{_STORYBOARD_FRAME_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"pad={_STORYBOARD_FRAME_WIDTH}:{_STORYBOARD_FRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=222222"
+    )
+    fallback_vf = (
+        f"scale={_STORYBOARD_FRAME_WIDTH}:{_STORYBOARD_FRAME_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"pad={_STORYBOARD_FRAME_WIDTH}:{_STORYBOARD_FRAME_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=222222"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        out_pattern = tmp_path / "frame_%02d.jpg"
+
+        def _run_ffmpeg(vf_filter: str) -> None:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                    str(path),
+                    "-vf",
+                    vf_filter,
+                    "-frames:v",
+                    str(_STORYBOARD_MAX_FRAMES),
+                    "-q:v",
+                    "5",
+                    str(out_pattern),
+                ],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                timeout=15,
+            )
+
+        try:
+            _run_ffmpeg(primary_vf)
+            frame_paths = sorted(tmp_path.glob("frame_*.jpg"))[:_STORYBOARD_MAX_FRAMES]
+            if not frame_paths:
+                _run_ffmpeg(fallback_vf)
+                frame_paths = sorted(tmp_path.glob("frame_*.jpg"))[:_STORYBOARD_MAX_FRAMES]
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="Video storyboard generation timed out",
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Video storyboard tool could not be executed",
+            ) from exc
+
+        if not frame_paths:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not extract storyboard frames for this video",
+            )
+
+        opened_frames: list[Image.Image] = []
+        try:
+            for fp in frame_paths:
+                with Image.open(fp) as raw_img:
+                    rgb = raw_img.convert("RGB")
+                    if rgb.size != (_STORYBOARD_FRAME_WIDTH, _STORYBOARD_FRAME_HEIGHT):
+                        rgb = rgb.resize((_STORYBOARD_FRAME_WIDTH, _STORYBOARD_FRAME_HEIGHT))
+                    opened_frames.append(rgb)
+
+            if not opened_frames:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Could not extract storyboard frames for this video",
+                )
+
+            strip = Image.new(
+                "RGB",
+                (_STORYBOARD_FRAME_WIDTH * len(opened_frames), _STORYBOARD_FRAME_HEIGHT),
+                (34, 34, 34),
+            )
+            for idx, frame in enumerate(opened_frames):
+                strip.paste(frame, (idx * _STORYBOARD_FRAME_WIDTH, 0))
+
+            buf = io.BytesIO()
+            strip.save(buf, format="JPEG", quality=82)
+            return buf.getvalue(), len(opened_frames)
+        except HTTPException:
+            raise
+        except (OSError, UnidentifiedImageError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not generate storyboard for this video",
+            ) from exc
+        finally:
+            for frame in opened_frames:
+                frame.close()
+
+
+def _store_storyboard_in_cache(cache: PreviewCache, key: str, jpeg_bytes: bytes) -> None:
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_file = Path(tmp_dir) / "storyboard.jpg"
+            tmp_file.write_bytes(jpeg_bytes)
+            cache.put(key, tmp_file)
+    except OSError:
+        pass
+
+
+@router.get("/media/{handle}/storyboard")
+async def media_storyboard(
+    handle: str,
+    request: Request,
+    session: AuthenticatedSession = Depends(current_session),
+):
+    auth_db = getattr(request.state, "auth_db", None)
+    if auth_db is not None and not check_rate_limit(
+        auth_db,
+        "media_storyboard",
+        session.session_id,
+        limit=60,
+        window_seconds=60,
+    ):
+        raise HTTPException(status_code=429, detail="Too many storyboard requests; please wait a moment")
+
+    try:
+        reference = _authorized_media(request, handle, session)
+    except MediaNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MediaForbidden as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+
+    if reference.hit.get("kind") != "video":
+        raise HTTPException(status_code=400, detail="Storyboard is only available for video files")
+
+    try:
+        cache, key, cached = await asyncio.to_thread(_lookup_storyboard_cache, reference.path)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Media source is unavailable") from exc
+
+    if cached is not None:
+        jpeg_bytes, frame_count = cached
+        return Response(
+            content=jpeg_bytes,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Storyboard-Frames": str(frame_count),
+            },
+        )
+
+    jpeg_bytes, frame_count = await asyncio.to_thread(_render_video_storyboard, reference.path)
+    await asyncio.to_thread(_store_storyboard_in_cache, cache, key, jpeg_bytes)
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Storyboard-Frames": str(frame_count),
+        },
+    )
 
 
 @router.get("/media/{handle}/download")

@@ -1,9 +1,10 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Archive, AudioLines, ChevronLeft, ChevronRight, FileText, Grid2X2, Image as ImageIcon, List, RefreshCw, Search, Settings, Users, Video } from "lucide-react";
+import { Archive, AudioLines, CalendarRange, ChevronLeft, ChevronRight, FileText, FolderKanban, Grid2X2, Image as ImageIcon, List, MapPin, RefreshCw, Search, Settings, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArchiveApiError, archiveApi } from "@/lib/archive-api";
@@ -13,7 +14,11 @@ import type { AuthenticatedUser } from "@/lib/server-session";
 import { ArchiveSectionNav } from "@/components/archive/archive-section-nav";
 import { PreviewPane } from "@/components/archive/preview-pane";
 import { SessionActions } from "@/components/auth/session-actions";
+import { ExploreShell } from "@/components/catalog/explore-shell";
+import { ProjectsShell } from "@/components/catalog/projects-shell";
 import { Button } from "@/components/ui/button";
+
+const SplitText = dynamic(() => import("@/components/react-bits/SplitText"));
 
 const typeOptions = [
   ["", "All types"], ["image", "Images"], ["screenshot", "Screenshots"],
@@ -23,11 +28,18 @@ const stateOptions = [["", "All indexing states"], ["done", "Indexed"], ["partia
 const fileIcons: Record<ResultKind, typeof ImageIcon> = { image: ImageIcon, screenshot: ImageIcon, document: FileText, video: Video, audio: AudioLines, code: FileText };
 
 type View = "grid" | "list";
+type BrowseTab = "folders" | "projects" | "timeline" | "places";
 type Props = { user: AuthenticatedUser; initialSourceId: string | null; initialFolder: string };
+
+function normalizeBrowseTab(value: string | null | undefined): BrowseTab {
+  if (value === "projects" || value === "timeline" || value === "places") return value;
+  return "folders";
+}
 
 export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const activeTab = normalizeBrowseTab(searchParams?.get("tab"));
   const paramSource = searchParams?.get("source");
   const paramFolder = searchParams?.get("folder");
   const syncedSourceId = searchParams?.has("source")
@@ -101,13 +113,13 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
   const listing = useQuery({
     queryKey: ["all-archive", params.toString()],
     queryFn: ({ signal }) => archiveApi.browseArchive(params, signal),
-    enabled: Boolean(effectiveSourceId),
+    enabled: activeTab === "folders" && Boolean(effectiveSourceId),
     retry: false,
   });
   useEffect(() => {
-    if (sourceId || !sourceListing.isSuccess || !firstAvailableSourceId) return;
+    if (activeTab !== "folders" || sourceId || !sourceListing.isSuccess || !firstAvailableSourceId) return;
     router.replace(`/all-archive?source=${encodeURIComponent(firstAvailableSourceId)}`, { scroll: false });
-  }, [router, sourceId, sourceListing.isSuccess, firstAvailableSourceId]);
+  }, [activeTab, router, sourceId, sourceListing.isSuccess, firstAvailableSourceId]);
   const data = listing.data;
   const selected = data?.items.find((item) => item.id === selectedId) ?? null;
   const result = selected ? toArchiveResult(selected) : null;
@@ -139,9 +151,27 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
     setText(""); setQuery(""); setMediaType(""); setState(""); setExtension(""); setSizeRange(""); setModifiedAfter(null); setModifiedRange(""); setOffset(0);
   };
   const selectItem = (item: ArchiveItem) => setSelectedId(item.id);
+  const setBrowseTab = (nextTab: BrowseTab) => {
+    const nextParams = new URLSearchParams();
+    if (nextTab === "folders") {
+      if (effectiveSourceId) nextParams.set("source", effectiveSourceId);
+      if (effectiveFolder !== ".") nextParams.set("folder", effectiveFolder);
+    } else {
+      nextParams.set("tab", nextTab);
+    }
+    const qs = nextParams.toString();
+    router.replace(`/all-archive${qs ? `?${qs}` : ""}`, { scroll: false });
+  };
+
+  const browseTabs: Array<{ id: BrowseTab; label: string; icon: typeof Archive }> = [
+    { id: "folders", label: "Folders", icon: Archive },
+    { id: "projects", label: "Projects", icon: FolderKanban },
+    { id: "timeline", label: "Timeline", icon: CalendarRange },
+    { id: "places", label: "Places", icon: MapPin },
+  ];
 
   return <main className="bg-sand-deep/65 p-2 sm:p-3">
-    <section aria-label="IIHS Media Archive library" className="flex h-[calc(100dvh-16px)] w-full flex-col overflow-hidden rounded-xl border border-rule-grey/60 bg-white shadow-[0_12px_40px_rgba(34,34,34,0.09)] sm:h-[calc(100dvh-24px)]">
+    <section aria-label="IIHS Media Archive browse hub" className="flex h-[calc(100dvh-16px)] w-full flex-col overflow-hidden rounded-xl border border-rule-grey/60 bg-white shadow-[0_12px_40px_rgba(34,34,34,0.09)] sm:h-[calc(100dvh-24px)]">
       <header className="flex min-h-16 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rule-grey/45 bg-white px-4 py-2.5 sm:px-6">
         <div className="flex items-center gap-2.5 border-r border-rule-grey/40 pr-4">
           <Image src="/IIHS-logo.svg" alt="IIHS" width={37} height={26} className="h-[24px] w-auto" priority />
@@ -159,7 +189,61 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
         canReview={facesEnabled}
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-rule-grey/40 bg-white px-4 pt-3 sm:px-6">
+        <div className="pb-2.5">
+          <SplitText
+            text="Browse the Archive"
+            tag="h1"
+            effect="rise"
+            trigger="load"
+            duration={0.5}
+            delay={25}
+            className="font-serif text-xl font-normal tracking-[-0.02em] text-ink"
+          />
+        </div>
+        <div
+          role="tablist"
+          aria-label="Browse views"
+          className="flex items-center gap-1 overflow-x-auto"
+        >
+          {browseTabs.map((tab) => {
+            const TabIcon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setBrowseTab(tab.id)}
+                className={`inline-flex h-10 shrink-0 items-center gap-1.5 border-b-2 px-3 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brick ${
+                  isActive
+                    ? "border-brick text-brick"
+                    : "border-transparent text-ink/70 hover:border-rule-grey/70 hover:text-ink"
+                }`}
+              >
+                <TabIcon aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {activeTab === "projects" ? (
+        <div key="projects" className="iihs-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden">
+          <ProjectsShell user={user} embedded />
+        </div>
+      ) : activeTab === "timeline" ? (
+        <div key="timeline" className="iihs-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden">
+          <ExploreShell user={user} embedded initialTab="timeline" />
+        </div>
+      ) : activeTab === "places" ? (
+        <div key="places" className="iihs-panel-enter flex min-h-0 flex-1 flex-col overflow-hidden">
+          <ExploreShell user={user} embedded initialTab="places" />
+        </div>
+      ) : (
+      <div key="folders" className="iihs-panel-enter flex min-h-0 flex-1 overflow-hidden">
         <aside aria-label="Archive sources and folders" className="hidden w-56 shrink-0 flex-col overflow-auto border-r border-rule-grey/40 bg-sand-light/55 p-3 md:flex lg:w-64">
           <p className="px-2 pb-2 text-xs font-semibold text-ink/60">Configured sources</p>
           {sources.map((source) => <button key={source.id} type="button" onClick={() => setLocation(source.id)} disabled={!source.available}
@@ -257,13 +341,14 @@ export function AllArchiveShell({ user, initialSourceId, initialFolder }: Props)
           <PreviewPane key={result.id} result={result} metadata={metadata.data as MediaMetadata | undefined} metadataLoading={metadata.isLoading} metadataError={metadata.error instanceof Error ? metadata.error.message : null} imageMetadata={imageMetadata.data as ImageMetadata | undefined} imageMetadataLoading={imageMetadata.isLoading} imageMetadataError={imageMetadata.error instanceof Error ? imageMetadata.error.message : null} />
         </div> : null}
       </div>
+      )}
     </section>
   </main>;
 }
 
 function ArchiveGridCard({ item, selected, onClick }: { item: ArchiveItem; selected: boolean; onClick: () => void }) {
   const Icon = fileIcons[item.kind];
-  return <button type="button" aria-pressed={selected} onClick={onClick} className={`group min-w-0 rounded-lg border p-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick ${selected ? "border-brick bg-warm-sand/70 ring-1 ring-brick/35" : "border-rule-grey/35 bg-white hover:border-rule-grey/75 hover:bg-sand-light/45"}`}>
+  return <button type="button" aria-pressed={selected} onClick={onClick} className={`iihs-card group min-w-0 rounded-lg border p-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brick ${selected ? "border-brick bg-warm-sand/70 ring-1 ring-brick/35" : "border-rule-grey/35 bg-white hover:bg-sand-light/45"}`}>
     <div className="relative aspect-[4/3] overflow-hidden rounded-[5px] border border-rule-grey/25 bg-sand-light/85">
       {item.preview_url ? <Image src={item.preview_url} alt="" fill sizes="(max-width: 640px) 90vw, (max-width: 1280px) 30vw, 240px" unoptimized className="object-cover" /> : <div className="grid h-full place-items-center text-brick/70"><Icon aria-hidden="true" className="size-9" strokeWidth={1.3} /></div>}
       <span className="absolute bottom-2 right-2 rounded bg-ink/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-white">{formatBytes(item.size)}</span>

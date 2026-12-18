@@ -20,6 +20,7 @@ from app.api.routes.archive import router as archive_router
 from app.auth.authorization import RequestSecurityError
 from app.auth.database import database_path, migrate
 from app.auth.oidc import OIDCFlowSessionMiddleware
+from app.catalog.routes import router as catalog_router
 from app.core.config import Settings
 from app.core.engine_config import EngineSettings
 from app.engine.supervisor import DigUpAdapter
@@ -193,6 +194,7 @@ def create_app(
     application.include_router(local_auth_router)
     application.include_router(admin_router)
     application.include_router(archive_router)
+    application.include_router(catalog_router)
     application.include_router(settings_router)
     if face_service is not None:
         application.include_router(create_faces_router(face_service))

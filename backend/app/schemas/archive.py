@@ -24,11 +24,14 @@ class SearchRequest(BaseModel):
     offset: int = Field(default=0, ge=0, le=10_000_000)
     modified_from: date | None = None
     modified_to: date | None = None
+    project_slug: str | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def search_query_or_people_filter_required(self) -> SearchRequest:
         self.query = self.query.strip()
-        if not self.query and not (self.people or self.exclude_people):
+        if self.project_slug is not None:
+            self.project_slug = self.project_slug.strip() or None
+        if not self.query and not (self.people or self.exclude_people or self.project_slug):
             raise ValueError("Search query cannot be blank")
         if len(set(self.people)) != len(self.people):
             raise ValueError("people cannot contain duplicate ids")
@@ -88,6 +91,12 @@ class SearchResponse(BaseModel):
     people_facets: list[PersonSearchFacet] | None = None
     widened_to: int | None = None
     limited_to_top: bool | None = None
+
+
+class SimilarSearchResponse(SearchResponse):
+    source_handle: str
+    source_name: str
+    derived_terms: list[str]
 
 
 class ArchiveSource(BaseModel):

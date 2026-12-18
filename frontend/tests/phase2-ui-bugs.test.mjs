@@ -110,6 +110,8 @@ test("AllArchiveShell gates People/Review tabs on facesApi.status().enabled, key
     },
     "@/components/archive/preview-pane": { PreviewPane: () => null },
     "@/components/auth/session-actions": { SessionActions: () => null },
+    "@/components/catalog/explore-shell": { ExploreShell: () => null },
+    "@/components/catalog/projects-shell": { ProjectsShell: () => null },
     "@/components/ui/button": { Button: () => null },
   });
 
